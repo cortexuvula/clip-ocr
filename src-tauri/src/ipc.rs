@@ -360,7 +360,9 @@ mod named {
             }
         }
 
-        let map_err = |_| std::io::Error::other("owner-only pipe DACL failed");
+        fn map_err<E>(_: E) -> std::io::Error {
+            std::io::Error::other("owner-only pipe DACL failed")
+        }
         let mut token = HANDLE::default();
         // SAFETY: queries the current process token with TOKEN_QUERY only.
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
