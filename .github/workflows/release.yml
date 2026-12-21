@@ -191,33 +191,6 @@ jobs:
             });
             return data.id;
 
-      # Update-check manifest: written from the tag and uploaded with the
-      # other assets for stable releases only (prereleases skip latest.json
-      # and are marked prerelease:true so releases/latest/download/latest.json
-      # is never broken for stable users). The client (src-tauri/src/update.rs)
-      # fetches releases/latest/download/latest.json — a missing asset keeps
-      # failing CLOSED client-side (typed "check failed"), never crashes.
-      - name: Upload latest.json
-        if: steps.get_version.outputs.IS_PRERELEASE != 'true'
-        env:
-          RELEASE_VERSION: ${{ steps.get_version.outputs.VERSION }}
-          RELEASE_ID: ${{ steps.create-release.outputs.result }}
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        with:
-          script: |
-            const tag = process.env.RELEASE_VERSION;
-            const releaseId = Number(process.env.RELEASE_ID);
-            const version = tag.replace(/^v/, '');
-            const notes_url = `https://github.com/${context.repo.owner}/${context.repo.repo}/releases/tag/${tag}`;
-            await github.rest.repos.uploadReleaseAsset({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: releaseId,
-              name: 'latest.json',
-              data: JSON.stringify({ version, notes_url }, null, 2) + "\n",
-              headers: { 'content-type': 'application/json' }
-            });
-
   # Tests/clippy/fmt must pass before the release is published. Publish
   # (draft:false) is gated on this job — a bad tag or broken build cannot
   # auto-ship to users.
@@ -351,6 +324,8 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
           APPLE_CERTIFICATE: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.P12_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -362,7 +337,8 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target universal-apple-darwin
+          includeUpdaterJson: false
+          args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
 
       # Windows x64
       - name: Build and upload (Windows)
@@ -370,9 +346,12 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target x86_64-pc-windows-msvc
+          includeUpdaterJson: false
+          args: --target x86_64-pc-windows-msvc --config src-tauri/tauri.release.conf.json
 
       # Linux x64
       - name: Build and upload (Linux)
@@ -380,9 +359,12 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target x86_64-unknown-linux-gnu
+          includeUpdaterJson: false
+          args: --target x86_64-unknown-linux-gnu --config src-tauri/tauri.release.conf.json
 
   publish-release:
     name: Publish Release
@@ -392,6 +374,140 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Unified updater + check manifest for stable releases only (prereleases
+      # skip latest.json and stay prerelease:true so stable clients never pull
+      # a prerelease). Including notes_url preserves backwards compatibility
+      # with v0.4.x/v0.5.0 check-only clients while platforms powers
+      # tauri-plugin-updater Ed25519-verified self-updates.
+      - name: Generate and upload unified latest.json
+        if: needs.create-release.outputs.is_prerelease != 'true'
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const releaseId = Number(process.env.RELEASE_ID);
+            const tag = process.env.RELEASE_VERSION;
+            const version = tag.replace(/^v/, '');
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const allAssets = await github.paginate(
+              github.rest.repos.listReleaseAssets,
+              { owner, repo, release_id: releaseId, per_page: 100 }
+            );
+            const byName = new Map(allAssets.map((a) => [a.name, a]));
+
+            const findSigned = (predicate) => {
+              const artifact = allAssets.find(
+                (a) => predicate(a.name) && byName.has(`${a.name}.sig`)
+              );
+              if (!artifact) return null;
+              return { artifact, sigAsset: byName.get(`${artifact.name}.sig`) };
+            };
+
+            const mac = findSigned((n) => n.endsWith('.app.tar.gz'));
+            const winNsis = findSigned((n) => n.endsWith('-setup.exe'));
+            const winMsi = findSigned((n) => n.endsWith('.msi'));
+            const winDefault = winNsis || winMsi;
+            const linux = findSigned((n) => n.endsWith('.AppImage'));
+
+            const missing = [];
+            if (!mac) missing.push('macOS universal (*.app.tar.gz + .sig)');
+            if (!winDefault) missing.push('Windows x64 (*-setup.exe or *.msi + .sig)');
+            if (!linux) missing.push('Linux x64 (*.AppImage + .sig)');
+            if (missing.length > 0) {
+              const names = allAssets.map((a) => a.name).sort().join(', ');
+              core.setFailed(
+                `Missing required signed updater artifacts: ${missing.join('; ')}. ` +
+                `Uploaded assets: [${names}]`
+              );
+              return;
+            }
+
+            const readSig = async (sigAsset) => {
+              const res = await github.rest.repos.getReleaseAsset({
+                owner,
+                repo,
+                asset_id: sigAsset.id,
+                headers: { accept: 'application/octet-stream' }
+              });
+              const bytes = Buffer.isBuffer(res.data)
+                ? res.data
+                : Buffer.from(res.data);
+              const sig = bytes.toString('utf8').trim();
+              if (!sig) {
+                throw new Error(`Empty signature asset: ${sigAsset.name}`);
+              }
+              return sig;
+            };
+
+            // Use the canonical published tag URL rather than draft browser_download_url
+            // (which can carry an untagged-<sha> path before draft:false).
+            const downloadUrl = (assetName) =>
+              `https://github.com/${owner}/${repo}/releases/download/${tag}/${encodeURIComponent(assetName)}`;
+
+            const macEntry = {
+              signature: await readSig(mac.sigAsset),
+              url: downloadUrl(mac.artifact.name)
+            };
+            const winNsisEntry = winNsis
+              ? {
+                  signature: await readSig(winNsis.sigAsset),
+                  url: downloadUrl(winNsis.artifact.name)
+                }
+              : null;
+            const winMsiEntry = winMsi
+              ? {
+                  signature: await readSig(winMsi.sigAsset),
+                  url: downloadUrl(winMsi.artifact.name)
+                }
+              : null;
+            const linuxEntry = {
+              signature: await readSig(linux.sigAsset),
+              url: downloadUrl(linux.artifact.name)
+            };
+
+            const platforms = {
+              'darwin-aarch64': macEntry,
+              'darwin-x86_64': macEntry,
+              'windows-x86_64': winNsisEntry || winMsiEntry,
+              'linux-x86_64': linuxEntry
+            };
+            if (winNsisEntry) {
+              platforms['windows-x86_64-nsis'] = winNsisEntry;
+            }
+            if (winMsiEntry) {
+              platforms['windows-x86_64-msi'] = winMsiEntry;
+            }
+
+            const manifest = {
+              version,
+              notes: `ClipOCR ${tag} — see release notes on GitHub.`,
+              notes_url: `https://github.com/${owner}/${repo}/releases/tag/${tag}`,
+              pub_date: new Date().toISOString(),
+              platforms
+            };
+
+            // Remove any prior latest.json before uploading (e.g. rerun).
+            for (const existing of allAssets.filter((a) => a.name === 'latest.json')) {
+              await github.rest.repos.deleteReleaseAsset({
+                owner,
+                repo,
+                asset_id: existing.id
+              });
+            }
+
+            await github.rest.repos.uploadReleaseAsset({
+              owner,
+              repo,
+              release_id: releaseId,
+              name: 'latest.json',
+              data: JSON.stringify(manifest, null, 2) + '\n',
+              headers: { 'content-type': 'application/json' }
+            });
+
       - name: Generate and upload SHA256SUMS.txt
         env:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}

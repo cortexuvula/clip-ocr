@@ -1,6 +1,6 @@
 # ClipOCR
 
-A standalone menu-bar utility: **CmdOrCtrl+Alt+X → drag-select → on-device OCR → text on the clipboard**. No main window, accounts, remote OCR, history, or analytics. Recognized text never leaves the device: the ONLY network request ClipOCR ever makes is the optional update check (see [Updates](#updates)), which contacts github.com and GitHub's release-asset hosts.
+A standalone menu-bar utility: **CmdOrCtrl+Alt+X → drag-select → on-device OCR → text on the clipboard**. No main window, accounts, remote OCR, history, or analytics. Recognized text never leaves the device: the ONLY network requests ClipOCR ever makes are the optional update check and user-confirmed signed update download (see [Updates](#updates)), which contact github.com and GitHub's release-asset hosts.
 
 **Website and downloads: <https://clipocr.ca>** — platform packages, privacy behaviour and the exact caveats for each OS. The [latest release](https://github.com/cortexuvula/clip-ocr/releases/latest) holds the installers.
 
@@ -20,13 +20,14 @@ macOS 12+ is the deployment target. Linux has been exercised on Hyprland/wlroots
 
 ## Updates
 
-ClipOCR checks for updates only when YOU ask it to (tray → **Check for updates…**), or — only if you enable it in Settings — automatically at most once a day. It is a CHECK, not an updater: nothing is downloaded, installed, or restarted. When a newer version exists, ClipOCR shows it and, on your click, opens the GitHub release page in your browser.
+ClipOCR checks for updates only when YOU ask it to (tray → **Check for updates…** or Settings), or — only if you enable it in Settings — automatically at most once a day. Checks never download or install anything on their own. When a newer version exists, ClipOCR notifies you and lets you either review the release notes or explicitly confirm an in-app signed update & restart.
 
-- Endpoint: `https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json` (fixed; redirects are followed only within github.com and its release-asset CDN hosts, over HTTPS).
-- The request carries nothing but the GET — no version, platform, or install identifier. GitHub sees your IP address; that is unavoidable.
-- Automatic checks: opt-in in Settings (**Check automatically (daily)**), default OFF, at most once per 24h, never during a capture, with 6h/12h/24h backoff after failures. Turn it off at any time in Settings.
-- Every failure (offline, proxy/TLS, 404, rate limit, malformed manifest) is reported as a typed status — never as "up to date" — and never affects OCR.
-- The tray menu shows an `Updates:` status row; the action says `Check for updates…` and becomes `Update ClipOCR…` when a newer version is known (it opens the release page — ClipOCR never installs anything).
+- Endpoint: `https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json` (fixed; redirects and update downloads are allowed only over HTTPS within `github.com` and GitHub's release-asset CDN hosts).
+- Zero telemetry: the check request carries nothing but the GET — no version, platform, or install identifier. GitHub sees your IP address; that is unavoidable.
+- Automatic checks: opt-in in Settings (**Check automatically (daily)**), default OFF, at most once per 24h, never during a capture, with 6h/12h/24h backoff after failures (persisting only local epoch timestamps in `update-cadence.toml`). Turn it off at any time in Settings.
+- User-confirmed Ed25519-signed self-update: supported on **macOS**, **Windows**, and **Linux AppImage**. Clicking **Install update & restart…** (or tray → **Update ClipOCR…**) opens a native confirmation dialog first; only after you confirm does ClipOCR download the release artifact, verify its Ed25519 (minisign) signature against the public key bundled in `tauri.conf.json`, install the update, and restart. On Linux `.deb`/`.rpm` (non-AppImage) installs, ClipOCR opens the GitHub release page in your browser instead.
+- Every failure (offline, proxy/TLS, 404, rate limit, malformed manifest, download error, signature verification failure, or install failure) is reported as a typed status — never as "up to date" — and never affects OCR.
+- The tray menu shows an `Updates:` status row; the action says `Check for updates…` and becomes `Update ClipOCR…` when a newer version is known.
 
 ## Build and run
 

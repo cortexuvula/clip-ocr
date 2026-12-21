@@ -30,9 +30,12 @@
       <h2>Updates</h2>
       <p id="update-status" role="status" aria-live="polite"></p>
       <label class="check"><input type="checkbox" id="updates-auto" aria-describedby="updates-disclosure"> Check automatically for updates (daily)</label>
-      <p class="disclosure" id="updates-disclosure">When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. GitHub can see your IP address. The check does not send your app version, platform, an installation identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. &ldquo;Check for updates now&rdquo; makes one request even when automatic checks are off.</p>
-      <button type="button" id="update-check">Check for updates now</button>
-      <button type="button" id="update-review" hidden>Review update…</button>
+      <p class="disclosure" id="updates-disclosure">When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. GitHub can see your IP address. The check does not send your app version, platform, an installation identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. &ldquo;Check for updates now&rdquo; makes one request even when automatic checks are off. Updates are only downloaded and installed after you confirm, and every package is verified with ClipOCR&rsquo;s embedded Ed25519 signing key before install.</p>
+      <div class="update-actions">
+        <button type="button" id="update-check">Check for updates now</button>
+        <button type="button" id="update-install" hidden>Install update &amp; restart…</button>
+        <button type="button" id="update-review" hidden>Review update…</button>
+      </div>
     </section>
     <section id="diagnostics" hidden>
       <h2>Status</h2>

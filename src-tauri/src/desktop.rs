@@ -54,6 +54,8 @@ pub struct AppState {
     tray_snapshot: Mutex<TraySnapshot>,
     tick_wake: Arc<tokio::sync::Notify>,
     recent_window_close_at: Mutex<Option<Instant>>,
+    restarting_for_update: AtomicBool,
+    update_prompt_open: Arc<AtomicBool>,
     hotkey_item: MenuItem<tauri::Wry>,
     engine_item: MenuItem<tauri::Wry>,
     permission_item: MenuItem<tauri::Wry>,
@@ -244,9 +246,8 @@ impl ipc::RequestHandler for AppRequest {
     }
 }
 
-fn notify(app: &tauri::AppHandle, out: &Outcome) {
-    let message = status_pill_message(out);
-    let gen = show_pill(app, &message);
+fn show_status_pill(app: &tauri::AppHandle, message: &str) {
+    let gen = show_pill(app, message);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(STATUS_PILL_DURATION).await;
@@ -256,6 +257,11 @@ fn notify(app: &tauri::AppHandle, out: &Outcome) {
             }
         }
     });
+}
+
+fn notify(app: &tauri::AppHandle, out: &Outcome) {
+    let message = status_pill_message(out);
+    show_status_pill(app, &message);
 }
 /// Open the canonical release page in the system browser (Rust side).
 /// The URL is validated at the POINT OF USE against the exact shape
@@ -370,11 +376,20 @@ fn refresh_menu(app: &tauri::AppHandle) {
         }
     );
     let update_text = update_status.tray_label();
+    let can_install = update::UpdateManager::self_update_supported();
     let update_action_text = match &update_status {
-        update::UpdateStatus::Available { .. } => "Update ClipOCR…",
-        _ => "Check for updates…",
-    }
-    .to_owned();
+        update::UpdateStatus::Available { latest } => {
+            if can_install {
+                format!("Update to v{latest}…")
+            } else {
+                format!("Review update v{latest}…")
+            }
+        }
+        update::UpdateStatus::Downloading { .. } | update::UpdateStatus::Installing { .. } => {
+            update_status.tray_label()
+        }
+        _ => "Check for updates…".to_owned(),
+    };
     let permission_text = if cfg!(target_os = "macos") {
         if permission {
             "Screen Recording: granted (Open Settings)"
@@ -524,9 +539,13 @@ pub struct DiagnosticsView {
 
 #[derive(serde::Serialize, Clone)]
 pub struct UpdateView {
-    /// One of: off | not_checked | checking | up_to_date | available | failed.
+    /// One of: off | not_checked | checking | up_to_date | available | downloading | installing | failed.
     pub state: String,
     pub latest: Option<String>,
+    /// Download percentage (`0..=100`) while `state == "downloading"`.
+    pub percent: Option<u8>,
+    /// Whether in-app signed self-update is supported on this installation.
+    pub can_install: bool,
     /// Fixed reason label (never a framework error string).
     pub reason: Option<&'static str>,
     pub last_checked: Option<String>,
@@ -535,21 +554,217 @@ pub struct UpdateView {
 
 fn update_view(manager: &update::UpdateManager) -> UpdateView {
     use update::UpdateStatus as S;
-    let (state, latest, reason) = match manager.status() {
-        S::Off => ("off", None, None),
-        S::NotChecked => ("not_checked", None, None),
-        S::Checking => ("checking", None, None),
-        S::UpToDate { latest } => ("up_to_date", Some(latest), None),
-        S::Available { latest } => ("available", Some(latest), None),
-        S::Failed { reason } => ("failed", None, Some(reason.label())),
+    let (state, latest, percent, reason) = match manager.status() {
+        S::Off => ("off", None, None, None),
+        S::NotChecked => ("not_checked", None, None, None),
+        S::Checking => ("checking", None, None, None),
+        S::UpToDate { latest } => ("up_to_date", Some(latest), None, None),
+        S::Available { latest } => ("available", Some(latest), None, None),
+        S::Downloading { latest, percent } => ("downloading", Some(latest), percent, None),
+        S::Installing { latest } => ("installing", Some(latest), None, None),
+        S::Failed { reason } => ("failed", None, None, Some(reason.label())),
     };
     UpdateView {
         state: state.to_owned(),
         latest,
+        percent,
+        can_install: update::UpdateManager::self_update_supported(),
         reason,
         last_checked: manager.last_success(),
         notes_url: manager.notes_url(),
     }
+}
+
+fn classify_updater_error(err: &tauri_plugin_updater::Error) -> update::CheckReason {
+    use tauri_plugin_updater::Error as E;
+    use update::CheckReason as R;
+    match err {
+        E::Minisign(_)
+        | E::Base64(_)
+        | E::SignatureUtf8(_)
+        | E::SignedVersionMismatch { .. }
+        | E::MissingSignedVersion
+        | E::InsecureTransportProtocol => R::VerificationFailed,
+        E::Reqwest(_)
+        | E::Network(_)
+        | E::Http(_)
+        | E::ReleaseNotFound
+        | E::UrlParse(_)
+        | E::TargetNotFound(_)
+        | E::TargetsNotFound(_)
+        | E::EmptyEndpoints => R::DownloadFailed,
+        _ => R::InstallFailed,
+    }
+}
+
+async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_updater::UpdaterExt;
+
+    let (latest, notes_url, prompt_flag) = {
+        let state = app.state::<AppState>();
+        if state.pipeline.busy() {
+            return Err("Wait for the current capture to finish before updating".into());
+        }
+        if state.update.is_installing() {
+            return Err("Update already in progress".into());
+        }
+        let latest = match state.update.status() {
+            update::UpdateStatus::Available { latest } => latest,
+            _ => return Err("No update available".into()),
+        };
+        (
+            latest,
+            state.update.notes_url(),
+            state.update_prompt_open.clone(),
+        )
+    };
+
+    if !update::UpdateManager::self_update_supported() {
+        if let Some(url) = notes_url {
+            open_release_page(&url);
+        }
+        return Ok(());
+    }
+
+    let Some(_prompt_guard) = core::InFlightGuard::acquire(&prompt_flag) else {
+        return Err("Update confirmation already open".into());
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(format!(
+            "Install ClipOCR v{latest}?\n\nClipOCR will download the signed update from GitHub, verify its Ed25519 signature, install it, and restart."
+        ))
+        .title("Update ClipOCR")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Update & Restart".into(),
+            "Cancel".into(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    if !rx.await.unwrap_or(false) {
+        return Ok(());
+    }
+
+    {
+        let state = app.state::<AppState>();
+        if state.pipeline.busy() {
+            return Err("Wait for the current capture to finish before updating".into());
+        }
+        if !state.update.begin_download(latest.clone()) {
+            return Err("Update already in progress".into());
+        }
+        let _ = app.emit_to("settings", "update-state", update_view(&state.update));
+    }
+    refresh_menu(&app);
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let fail_with = |app: &tauri::AppHandle, reason: update::CheckReason| {
+            let state = app.state::<AppState>();
+            state.restarting_for_update.store(false, Ordering::SeqCst);
+            state.update.fail_install(reason);
+            let _ = app.emit_to("settings", "update-state", update_view(&state.update));
+            refresh_menu(app);
+            show_status_pill(app, reason.label());
+        };
+
+        let updater = match app_handle.updater() {
+            Ok(u) => u,
+            Err(err) => {
+                fail_with(&app_handle, classify_updater_error(&err));
+                return;
+            }
+        };
+        let upd = match updater.check().await {
+            Ok(Some(upd)) => upd,
+            Ok(None) => {
+                fail_with(&app_handle, update::CheckReason::Unavailable);
+                return;
+            }
+            Err(err) => {
+                fail_with(&app_handle, classify_updater_error(&err));
+                return;
+            }
+        };
+        if update::is_newer(&upd.version, env!("CARGO_PKG_VERSION")) != Some(true)
+            || !update::is_allowed_download_url(upd.download_url.as_str())
+        {
+            fail_with(&app_handle, update::CheckReason::VerificationFailed);
+            return;
+        }
+
+        let mut downloaded: u64 = 0;
+        let mut last_percent: Option<u8> = None;
+        let mut last_emit: Option<Instant> = None;
+        let progress_app = app_handle.clone();
+        let progress_latest = latest.clone();
+        let finish_app = app_handle.clone();
+        let finish_latest = latest.clone();
+
+        let res = upd
+            .download_and_install(
+                move |chunk_len, content_len| {
+                    downloaded = downloaded.saturating_add(chunk_len as u64);
+                    let percent = content_len.and_then(|total| {
+                        (total > 0).then(|| {
+                            let pct = downloaded.saturating_mul(100) / total;
+                            u8::try_from(pct.min(100)).unwrap_or(100)
+                        })
+                    });
+                    let percent_changed = match (last_percent, percent) {
+                        (Some(prev), Some(curr)) => curr >= prev.saturating_add(2) || curr == 100,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if percent_changed
+                        || last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                    {
+                        last_percent = percent;
+                        last_emit = Some(Instant::now());
+                        let state = progress_app.state::<AppState>();
+                        state
+                            .update
+                            .set_download_progress(&progress_latest, percent);
+                        let _ = progress_app.emit_to(
+                            "settings",
+                            "update-state",
+                            update_view(&state.update),
+                        );
+                        refresh_menu(&progress_app);
+                    }
+                },
+                move || {
+                    let state = finish_app.state::<AppState>();
+                    // Windows `download_and_install` may exit the app inside
+                    // `install_inner` after launching the installer; allow clean exit.
+                    state.restarting_for_update.store(true, Ordering::SeqCst);
+                    state.update.begin_install(finish_latest);
+                    let _ =
+                        finish_app.emit_to("settings", "update-state", update_view(&state.update));
+                    refresh_menu(&finish_app);
+                },
+            )
+            .await;
+
+        match res {
+            Ok(()) => {
+                app_handle
+                    .state::<AppState>()
+                    .restarting_for_update
+                    .store(true, Ordering::SeqCst);
+                app_handle.restart();
+            }
+            Err(err) => {
+                fail_with(&app_handle, classify_updater_error(&err));
+            }
+        }
+    });
+
+    Ok(())
 }
 #[tauri::command]
 fn progress_message(state: tauri::State<'_, AppState>) -> String {
@@ -745,6 +960,16 @@ fn open_update_page(
     Ok(())
 }
 
+/// Settings button "Install update & restart…": prompts native confirmation,
+/// then downloads, verifies the Ed25519 signature, installs, and restarts.
+#[tauri::command]
+async fn install_update(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    start_confirmed_update(app).await
+}
+
 pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         // Secondary GUI launches never accept arbitrary argv. CLI uses the private
@@ -756,6 +981,8 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
@@ -771,6 +998,7 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
             selftest_capture,
             request_update_check,
             open_update_page,
+            install_update,
             progress_message
         ])
         .setup(move |app| {
@@ -877,6 +1105,8 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 tray_snapshot: Mutex::new(TraySnapshot::default()),
                 tick_wake: Arc::new(tokio::sync::Notify::new()),
                 recent_window_close_at: Mutex::new(None),
+                restarting_for_update: AtomicBool::new(false),
+                update_prompt_open: Arc::new(AtomicBool::new(false)),
                 hotkey_item,
                 engine_item,
                 permission_item,
@@ -928,16 +1158,32 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                         }
                         "update_action" => {
                             let state = app.state::<AppState>();
-                            if let update::UpdateStatus::Available { .. } = state.update.status() {
-                                if let Some(url) = state.update.notes_url() {
-                                    open_release_page(&url);
+                            match state.update.status() {
+                                update::UpdateStatus::Available { .. } => {
+                                    if update::UpdateManager::self_update_supported() {
+                                        let handle = app.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            if let Err(msg) =
+                                                start_confirmed_update(handle.clone()).await
+                                            {
+                                                show_status_pill(&handle, &msg);
+                                            }
+                                        });
+                                    } else if let Some(url) = state.update.notes_url() {
+                                        open_release_page(&url);
+                                    }
                                 }
-                            } else {
-                                // Flag only — the network request is made
-                                // by the resident tick when idle, never
-                                // from the menu callback itself.
-                                state.update.request_manual();
-                                update_tick(app);
+                                update::UpdateStatus::Downloading { .. }
+                                | update::UpdateStatus::Installing { .. } => {
+                                    show_status_pill(app, "Update in progress");
+                                }
+                                _ => {
+                                    // Flag only — the network request is made
+                                    // by the resident tick when idle, never
+                                    // from the menu callback itself.
+                                    state.update.request_manual();
+                                    update_tick(app);
+                                }
                             }
                         }
                         "about" => {
@@ -1054,13 +1300,14 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
             tauri::RunEvent::ExitRequested { code, api, .. } => {
                 let state = app.state::<AppState>();
                 let active = state.pipeline.in_flight.load(Ordering::SeqCst);
+                let restarting = state.restarting_for_update.load(Ordering::SeqCst);
                 let from_window_close = state
                     .recent_window_close_at
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .is_some_and(|t| t.elapsed() < WINDOW_CLOSE_EXIT_WINDOW);
-                if prevent_resident_exit(code, active, from_window_close) {
+                if prevent_resident_exit(code, active, from_window_close, restarting) {
                     api.prevent_exit();
                     if active && !from_window_close {
                         notify(app, &Outcome::new(Status::InProgress));
@@ -1072,7 +1319,15 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-fn prevent_resident_exit(code: Option<i32>, capture_active: bool, from_window_close: bool) -> bool {
+fn prevent_resident_exit(
+    code: Option<i32>,
+    capture_active: bool,
+    from_window_close: bool,
+    restarting_for_update: bool,
+) -> bool {
+    if restarting_for_update {
+        return false;
+    }
     // Only block ExitRequested while a capture is active (so the picker child
     // is reaped and its capture file removed) or when closing the last
     // on-demand window (Settings/progress/selftest) triggered code=None. Idle
@@ -1083,13 +1338,61 @@ fn prevent_resident_exit(code: Option<i32>, capture_active: bool, from_window_cl
 mod tests {
     use super::*;
     #[test]
-    fn last_window_closing_never_exits_the_resident_while_idle_quit_exits() {
-        assert!(prevent_resident_exit(None, false, true));
-        assert!(prevent_resident_exit(None, true, true));
-        assert!(prevent_resident_exit(None, true, false));
-        assert!(!prevent_resident_exit(None, false, false));
-        assert!(prevent_resident_exit(Some(0), true, false));
-        assert!(!prevent_resident_exit(Some(0), false, false));
+    fn last_window_closing_never_exits_the_resident_while_idle_quit_and_update_restart_exit() {
+        assert!(prevent_resident_exit(None, false, true, false));
+        assert!(prevent_resident_exit(None, true, true, false));
+        assert!(prevent_resident_exit(None, true, false, false));
+        assert!(!prevent_resident_exit(None, false, false, false));
+        assert!(prevent_resident_exit(Some(0), true, false, false));
+        assert!(!prevent_resident_exit(Some(0), false, false, false));
+        // Self-update restart always allows exit cleanly.
+        assert!(!prevent_resident_exit(None, false, true, true));
+        assert!(!prevent_resident_exit(Some(0), false, false, true));
+        assert!(!prevent_resident_exit(None, true, false, true));
+    }
+    #[test]
+    fn updater_errors_classify_into_typed_verification_download_and_install_reasons() {
+        use tauri_plugin_updater::Error as E;
+        use update::CheckReason as R;
+        assert_eq!(
+            classify_updater_error(&E::MissingSignedVersion),
+            R::VerificationFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::InsecureTransportProtocol),
+            R::VerificationFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::SignedVersionMismatch {
+                signed: "0.4.0".into(),
+                announced: "0.5.0".into(),
+            }),
+            R::VerificationFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::SignatureUtf8("bad".into())),
+            R::VerificationFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::Network("timeout".into())),
+            R::DownloadFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::ReleaseNotFound),
+            R::DownloadFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::TargetNotFound("darwin-aarch64".into())),
+            R::DownloadFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::InvalidUpdaterFormat),
+            R::InstallFailed
+        );
+        assert_eq!(
+            classify_updater_error(&E::TempDirNotFound),
+            R::InstallFailed
+        );
     }
     #[test]
     fn status_pill_and_diagnostic_labels_are_fixed_and_privacy_safe() {
