@@ -71,6 +71,9 @@ pub enum CheckReason {
     Tls,
     Unavailable,
     RateLimited,
+    DownloadFailed,
+    VerificationFailed,
+    InstallFailed,
 }
 
 impl CheckReason {
@@ -81,6 +84,9 @@ impl CheckReason {
             CheckReason::Tls => "Secure connection could not be verified",
             CheckReason::Unavailable => "Update service unavailable",
             CheckReason::RateLimited => "Too many requests",
+            CheckReason::DownloadFailed => "Update download failed",
+            CheckReason::VerificationFailed => "Update signature verification failed",
+            CheckReason::InstallFailed => "Update install failed",
         }
     }
 }
@@ -166,31 +172,52 @@ pub enum CheckOutcome {
     Available { latest: String, notes_url: String },
 }
 
+/// Is `url` an HTTPS URL on one of the allowlisted GitHub release/CDN hosts?
+pub fn is_allowed_download_url(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return REDIRECT_HOSTS.contains(&host);
+    }
+    false
+}
+
 /// Validate a redirect target: absolute HTTPS URL whose host is on the
 /// allowlist. Relative locations are rejected (the endpoint never sends
 /// them; if it ever does, failing closed is correct).
 fn validate_redirect(location: &str) -> Result<String, CheckReason> {
-    if let Some(rest) = location.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
-        if REDIRECT_HOSTS.contains(&host) {
-            return Ok(location.to_owned());
-        }
+    if is_allowed_download_url(location) {
+        return Ok(location.to_owned());
     }
     Err(CheckReason::Unavailable)
 }
 
-/// Parse and validate the manifest body. Any deviation — size, JSON shape,
-/// version grammar, notes_url shape — is the same typed failure. The
-/// notes_url must match [`is_canonical_release_url`].
+/// Parse and validate the manifest body (both the legacy `{version, notes_url}`
+/// shape and the unified Tauri updater `latest.json` with `notes`, `pub_date`,
+/// and `platforms`). Any deviation — size, JSON shape, version grammar,
+/// `notes_url` tag binding, or non-allowlisted platform URL — fails closed.
 fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, CheckReason> {
     if body.len() > MAX_BODY_BYTES {
         return Err(CheckReason::Unavailable);
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
+    struct PlatformArtifact {
+        signature: String,
+        url: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Manifest {
         version: String,
         notes_url: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        notes: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        pub_date: Option<String>,
+        #[serde(default)]
+        platforms: Option<std::collections::BTreeMap<String, PlatformArtifact>>,
     }
     let manifest: Manifest = serde_json::from_slice(body).map_err(|_| CheckReason::Unavailable)?;
     if parse_version(&manifest.version).is_none() {
@@ -202,6 +229,13 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
     let expected_notes_url = format!("{TAG_URL_PREFIX}{}", manifest.version);
     if !is_canonical_release_url(&manifest.notes_url) || manifest.notes_url != expected_notes_url {
         return Err(CheckReason::Unavailable);
+    }
+    if let Some(platforms) = &manifest.platforms {
+        for artifact in platforms.values() {
+            if artifact.signature.trim().is_empty() || !is_allowed_download_url(&artifact.url) {
+                return Err(CheckReason::Unavailable);
+            }
+        }
     }
     match is_newer(&manifest.version, current_version) {
         Some(true) => Ok(CheckOutcome::Available {
@@ -341,6 +375,13 @@ pub enum UpdateStatus {
     Available {
         latest: String,
     },
+    Downloading {
+        latest: String,
+        percent: Option<u8>,
+    },
+    Installing {
+        latest: String,
+    },
     Failed {
         reason: CheckReason,
     },
@@ -355,6 +396,21 @@ impl UpdateStatus {
             UpdateStatus::Checking => "Updates: Checking…".into(),
             UpdateStatus::UpToDate { .. } => "Updates: Up to date".into(),
             UpdateStatus::Available { latest } => format!("Update available: v{latest}"),
+            UpdateStatus::Downloading {
+                latest,
+                percent: Some(pct),
+            } => format!("Downloading v{latest}… {pct}%"),
+            UpdateStatus::Downloading {
+                latest,
+                percent: None,
+            } => format!("Downloading v{latest}…"),
+            UpdateStatus::Installing { latest } => format!("Installing v{latest}…"),
+            UpdateStatus::Failed {
+                reason:
+                    CheckReason::DownloadFailed
+                    | CheckReason::VerificationFailed
+                    | CheckReason::InstallFailed,
+            } => "Updates: Update failed".into(),
             UpdateStatus::Failed { .. } => "Updates: Check failed".into(),
         }
     }
@@ -563,15 +619,89 @@ impl UpdateManager {
     /// User asked for a check (tray / Settings). The network request is
     /// still made only by the resident tick — never from the UI command.
     /// Re-requests within [`MANUAL_REQUEST_WINDOW`] of the last started
-    /// check are ignored so a UI loop cannot hammer the endpoint.
+    /// check (or while an update download/install is in flight) are ignored.
     pub fn request_manual(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            inner.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        ) {
+            return;
+        }
         if let Some(t) = inner.last_started {
             if t.elapsed() < MANUAL_REQUEST_WINDOW {
                 return; // a check just ran; ignore the re-arm
             }
         }
         inner.pending_manual = true;
+    }
+
+    /// Begin a user-confirmed download. Transitions `Available` ->
+    /// `Downloading { latest, percent: None }`; returns `false` if an install
+    /// is already in progress or no update is currently `Available`.
+    pub fn begin_download(&self, latest: String) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(inner.status, UpdateStatus::Available { .. }) {
+            return false;
+        }
+        inner.status = UpdateStatus::Downloading {
+            latest,
+            percent: None,
+        };
+        true
+    }
+
+    /// Update download progress percentage (`0..=100`) while in `Downloading`.
+    pub fn set_download_progress(&self, latest: &str, percent: Option<u8>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let UpdateStatus::Downloading {
+            latest: cur,
+            percent: cur_pct,
+        } = &mut inner.status
+        {
+            if cur == latest {
+                *cur_pct = percent.map(|p| p.min(100));
+            }
+        }
+    }
+
+    /// Transition to `Installing { latest }` after download and Ed25519
+    /// signature verification succeed.
+    pub fn begin_install(&self, latest: String) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.status = UpdateStatus::Installing { latest };
+    }
+
+    /// Record a download, signature-verification, or installation failure.
+    pub fn fail_install(&self, reason: CheckReason) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.status = UpdateStatus::Failed { reason };
+    }
+
+    /// True while a signed self-update is downloading or installing.
+    pub fn is_installing(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            inner.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        )
+    }
+
+    /// Whether in-app signed self-update & restart is supported for the
+    /// current platform/packaging (macOS, Windows, and Linux AppImage).
+    pub fn self_update_supported() -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            true
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("APPIMAGE").is_some()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -608,6 +738,12 @@ impl UpdateManager {
             return None; // pending flags survive the deferral
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            inner.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        ) {
+            return None;
+        }
         let manual = inner.pending_manual;
         let persisted_ready = match inner.persisted_not_before {
             Some(not_before) => not_before
@@ -1774,6 +1910,153 @@ mod tests {
 
         // Shared agent singleton returns the exact same static reference.
         assert!(std::ptr::eq(UreqTransport::agent(), UreqTransport::agent()));
+    }
+
+    #[test]
+    fn unified_tauri_manifest_parses_and_validates_platform_urls() {
+        let unified = br#"{
+            "version": "0.5.0",
+            "notes": "ClipOCR v0.5.0 - see release notes on GitHub.",
+            "notes_url": "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.5.0",
+            "pub_date": "2026-12-20T18:00:00Z",
+            "platforms": {
+                "darwin-aarch64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu",
+                    "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR_universal.app.tar.gz"
+                },
+                "windows-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu",
+                    "url": "https://objects.githubusercontent.com/signed/ClipOCR_0.5.0_x64-setup.exe"
+                }
+            }
+        }"#;
+        let t = FakeTransport::new(vec![resp(200, unified.to_vec())]);
+        assert_eq!(
+            check_once(t.as_ref(), CURRENT),
+            Ok(CheckOutcome::Available {
+                latest: "0.5.0".into(),
+                notes_url: notes_for("0.5.0"),
+            })
+        );
+
+        // Non-allowlisted platform download URL must fail closed.
+        let bad_platform = br#"{
+            "version": "0.5.0",
+            "notes": "ClipOCR v0.5.0",
+            "notes_url": "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.5.0",
+            "pub_date": "2026-12-20T18:00:00Z",
+            "platforms": {
+                "darwin-aarch64": {
+                    "signature": "dW50cnVzdGVk",
+                    "url": "https://evil.test/ClipOCR.app.tar.gz"
+                }
+            }
+        }"#;
+        let t_bad = FakeTransport::new(vec![resp(200, bad_platform.to_vec())]);
+        assert_eq!(
+            check_once(t_bad.as_ref(), CURRENT),
+            Err((CheckReason::Unavailable, None))
+        );
+    }
+
+    #[test]
+    fn allowed_download_url_enforces_https_and_host_allowlist() {
+        for ok in [
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR.app.tar.gz",
+            "https://objects.githubusercontent.com/signed/asset?x=1",
+            "https://release-assets.githubusercontent.com/asset",
+        ] {
+            assert!(is_allowed_download_url(ok), "{ok} should be allowed");
+        }
+        for bad in [
+            "http://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR.app.tar.gz",
+            "https://evil.test/asset",
+            "https://github.com.evil.test/asset",
+            "https://github.com@evil.test/asset",
+            "/relative/path",
+            "",
+        ] {
+            assert!(!is_allowed_download_url(bad), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn manager_install_lifecycle_transitions_and_guards() {
+        let t = FakeTransport::new(vec![resp(200, ok_version("0.5.0"))]);
+        let m = UpdateManager::with_version(t, true, CURRENT);
+
+        // Cannot start download before an update is Available.
+        assert!(!m.begin_download("0.5.0".into()));
+        assert!(!m.is_installing());
+
+        // Discover v0.5.0 -> Available.
+        m.request_manual();
+        let lease = m.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        m.run_check(&lease, SystemTime::UNIX_EPOCH);
+        drop(lease);
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+
+        // Available -> Downloading; second concurrent begin_download returns false.
+        assert!(m.begin_download("0.5.0".into()));
+        assert!(!m.begin_download("0.5.0".into()));
+        assert!(m.is_installing());
+        assert_eq!(m.status().tray_label(), "Downloading v0.5.0…");
+
+        // Progress updates clamp to 100 and ignore mismatched versions.
+        m.set_download_progress("0.9.9", Some(50));
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Downloading {
+                latest: "0.5.0".into(),
+                percent: None
+            }
+        );
+        m.set_download_progress("0.5.0", Some(42));
+        assert_eq!(m.status().tray_label(), "Downloading v0.5.0… 42%");
+        m.set_download_progress("0.5.0", Some(150));
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Downloading {
+                latest: "0.5.0".into(),
+                percent: Some(100)
+            }
+        );
+
+        // Periodic/manual ticks defer while installing.
+        assert!(m
+            .tick(Instant::now() + CHECK_INTERVAL, Duration::ZERO, false)
+            .is_none());
+
+        // Downloading -> Installing.
+        m.begin_install("0.5.0".into());
+        assert!(m.is_installing());
+        assert!(!m.begin_download("0.5.0".into()));
+        assert_eq!(m.status().tray_label(), "Installing v0.5.0…");
+
+        // Failure transitions cleanly out of installing with typed label.
+        m.fail_install(CheckReason::VerificationFailed);
+        assert!(!m.is_installing());
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Failed {
+                reason: CheckReason::VerificationFailed
+            }
+        );
+        assert_eq!(
+            CheckReason::VerificationFailed.label(),
+            "Update signature verification failed"
+        );
+        assert_eq!(
+            CheckReason::DownloadFailed.label(),
+            "Update download failed"
+        );
+        assert_eq!(CheckReason::InstallFailed.label(), "Update install failed");
+        assert_eq!(m.status().tray_label(), "Updates: Update failed");
     }
 
     // ---- time formatting ----

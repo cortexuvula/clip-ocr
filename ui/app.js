@@ -169,25 +169,43 @@ if (section === 'settings') {
     const u = update || {};
     const v = version || currentVersion;
     const line = document.getElementById('update-status');
+    const checkBtn = document.getElementById('update-check');
+    const installBtn = document.getElementById('update-install');
     const review = document.getElementById('update-review');
     const last = u.last_checked ? `Last successful check: ${u.last_checked}.` : 'Last successful check: Never.';
     if (u.state === 'checking') {
       line.textContent = 'Checking for updates…';
+    } else if (u.state === 'downloading') {
+      const pct = typeof u.percent === 'number' ? ` ${u.percent}%` : '';
+      line.textContent = `Downloading ClipOCR v${u.latest}…${pct}`;
+    } else if (u.state === 'installing') {
+      line.textContent = `Installing ClipOCR v${u.latest} and restarting…`;
     } else if (u.state === 'up_to_date') {
       line.textContent = `ClipOCR v${v} is up to date. Last checked: ${u.last_checked || 'Never'}.`;
     } else if (u.state === 'available') {
       line.textContent = `ClipOCR v${u.latest} is available. Installed: v${v}.`;
     } else if (u.state === 'failed') {
-      line.textContent = `Could not check for updates: ${u.reason || 'Update service unavailable'}. ${last}`;
+      const reason = u.reason || 'Update service unavailable';
+      const isInstallFailure = reason !== 'Update service unavailable' && reason.startsWith('Update ');
+      line.textContent = isInstallFailure
+        ? `${reason}. ${last}`
+        : `Could not check for updates: ${reason}. ${last}`;
     } else {
       // off / not_checked / unknown: no check result to project.
       line.textContent = 'No update check has been made yet.';
     }
+    const busy = u.state === 'checking' || u.state === 'downloading' || u.state === 'installing';
+    const canInstall = Boolean(u.can_install);
+    const available = u.state === 'available';
     // "Check for updates now" STAYS visible even when an update is
     // available — a control the user may be reaching for must not be
     // displaced by an asynchronously appearing one. [hidden] display:none
-    // keeps "Review update…" out of the tab/focus order while hidden.
-    review.hidden = u.state !== 'available';
+    // keeps hidden controls out of the tab/focus order.
+    installBtn.hidden = !(available && canInstall);
+    review.hidden = !available;
+    review.textContent = canInstall ? 'Release notes…' : 'Review update…';
+    checkBtn.disabled = busy;
+    installBtn.disabled = busy;
   }
 
   function renderDiagnostics(diag) {
@@ -320,6 +338,31 @@ if (section === 'settings') {
     }).catch(() => {
       line.textContent = 'Check could not be started.';
     });
+  });
+  document.getElementById('update-install').addEventListener('click', () => {
+    const installBtn = document.getElementById('update-install');
+    const checkBtn = document.getElementById('update-check');
+    installBtn.disabled = true;
+    checkBtn.disabled = true;
+    invoke('install_update')
+      .then(() => {
+        refreshPassiveState();
+      })
+      .catch(error => {
+        const msg = extractErrorMessage(error);
+        invoke('load_settings')
+          .then(view => {
+            renderUpdateRegion(view.update, view.version);
+            if (msg && (!view.update || view.update.state !== 'failed')) {
+              document.getElementById('update-status').textContent = msg;
+            }
+          })
+          .catch(() => {
+            installBtn.disabled = false;
+            checkBtn.disabled = false;
+            document.getElementById('update-status').textContent = msg || 'Update install failed.';
+          });
+      });
   });
   document.getElementById('update-review').addEventListener('click', () => {
     invoke('open_update_page').catch(error => {

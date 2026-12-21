@@ -9,7 +9,7 @@ p { line-height: 1.5; } label, .field { display: block; margin: 15px 0; } .field
 footer { font-size: 12px; opacity: .75; line-height: 1.45; } #status { min-height: 24px; font-weight: 600; margin: 0; }
 #updates h2, #diagnostics h2 { font-size: 16px; margin: 20px 0 8px; } #updates p { margin: 8px 0; } .disclosure { font-size: 12px; opacity: .75; line-height: 1.45; }
 #update-status { min-height: 21px; }
-#updates button + button { margin-left: 8px; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .diag-list { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 12px; opacity: .85; } .diag-list dt { font-weight: 600; } .diag-list dd { margin: 0; }
 /* The commit action follows its content: one save row at the end of the
    form with the feedback element adjacent. No sticky bar — it would cover

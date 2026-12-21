@@ -23,6 +23,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -37,5 +38,13 @@
       "infoPlist": "Info.plist"
     },
     "targets": "all"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE3NEVFOTg4QzM2QTk2M0QKUldROWxtckRpT2xPRjYxY0Rob0F4Q0NqamxMbEFickE2ZTllSXNLTUh3Z1hxbnlQc3JQRU5PaVcK",
+      "endpoints": [
+        "https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json"
+      ]
+    }
   }
 }
