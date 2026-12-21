@@ -20,8 +20,9 @@
 //! the resident). The webview/UI never gains HTTP capability; it only
 //! reads passive state and sets a "please check" flag.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::InFlightGuard;
@@ -179,8 +180,8 @@ fn validate_redirect(location: &str) -> Result<String, CheckReason> {
 }
 
 /// Parse and validate the manifest body. Any deviation — size, JSON shape,
-/// version grammar, notes_url host — is the same typed failure. The
-/// notes_url must be HTTPS on github.com under this repository.
+/// version grammar, notes_url shape — is the same typed failure. The
+/// notes_url must match [`is_canonical_release_url`].
 fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, CheckReason> {
     if body.len() > MAX_BODY_BYTES {
         return Err(CheckReason::Unavailable);
@@ -195,25 +196,22 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
     if parse_version(&manifest.version).is_none() {
         return Err(CheckReason::Unavailable);
     }
-    // notes_url: strict string form — exactly this repository on github.com
-    // over HTTPS, with an optional path suffix. No percent/host tricks.
-    let prefix = "https://github.com/cortexuvula/clip-ocr";
-    let ok = manifest
-        .notes_url
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    if !ok {
+    // notes_url: bind strictly to the canonical release-tag URL for this exact
+    // manifest version (matching release.yml), so a manifest cannot advertise
+    // one version while linking to an unrelated tag or non-canonical URL.
+    let expected_notes_url = format!("{TAG_URL_PREFIX}{}", manifest.version);
+    if !is_canonical_release_url(&manifest.notes_url) || manifest.notes_url != expected_notes_url {
         return Err(CheckReason::Unavailable);
     }
-    if is_newer(&manifest.version, current_version) == Some(true) {
-        Ok(CheckOutcome::Available {
+    match is_newer(&manifest.version, current_version) {
+        Some(true) => Ok(CheckOutcome::Available {
             latest: manifest.version,
             notes_url: manifest.notes_url,
-        })
-    } else {
-        Ok(CheckOutcome::UpToDate {
+        }),
+        Some(false) => Ok(CheckOutcome::UpToDate {
             latest: manifest.version,
-        })
+        }),
+        None => Err(CheckReason::Unavailable),
     }
 }
 
@@ -225,7 +223,7 @@ pub fn check_once(
     current_version: &str,
 ) -> Result<CheckOutcome, (CheckReason, Option<Duration>)> {
     let mut url = ENDPOINT.to_owned();
-    for _ in 0..MAX_REDIRECT_HOPS {
+    for hop in 0..=MAX_REDIRECT_HOPS {
         let resp = transport
             .get(&url, REQUEST_TIMEOUT, MAX_BODY_BYTES)
             .map_err(|e| (from_transport(e), None))?;
@@ -234,6 +232,9 @@ pub fn check_once(
                 return parse_manifest(&resp.body, current_version).map_err(|r| (r, None));
             }
             301 | 302 | 303 | 307 | 308 => {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err((CheckReason::Unavailable, None));
+                }
                 let Some(location) = resp.location else {
                     return Err((CheckReason::Unavailable, None));
                 };
@@ -359,12 +360,103 @@ impl UpdateStatus {
     }
 }
 
+/// Strictly local cadence timestamps persisted across restarts. Contains ONLY
+/// local Unix epoch seconds — never server-issued tokens or ETags — preserving
+/// the zero-install-id privacy contract.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PersistedCadence {
+    last_success_epoch: Option<u64>,
+    backoff_until_epoch: Option<u64>,
+}
+
+const MAX_CADENCE_FILE_BYTES: u64 = 4096;
+
+fn load_persisted_cadence(path: &Path) -> Option<PersistedCadence> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX_CADENCE_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_CADENCE_FILE_BYTES {
+        return None;
+    }
+    toml::from_str(&text).ok()
+}
+
+fn save_persisted_cadence(path: &Path, state: &PersistedCadence) {
+    use std::io::Write;
+    let Ok(text) = toml::to_string_pretty(state) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!("update-cadence-{}.tmp", uuid::Uuid::new_v4()));
+    let _cleanup = crate::storage::RemoveOnDrop(tmp.clone());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = opts.open(&tmp) else {
+        return;
+    };
+    if file.write_all(text.as_bytes()).is_err() || file.sync_all().is_err() {
+        return;
+    }
+    drop(file);
+    let _ = std::fs::rename(&tmp, path);
+}
+
+fn persisted_not_before(
+    persisted: &PersistedCadence,
+    now_epoch: u64,
+    now_inst: Instant,
+) -> Option<Instant> {
+    let mut wait_secs = 0u64;
+    if let Some(last_ok) = persisted.last_success_epoch {
+        if last_ok > 0 && last_ok <= now_epoch {
+            let elapsed = now_epoch - last_ok;
+            if elapsed < CHECK_INTERVAL.as_secs() {
+                wait_secs = wait_secs.max(CHECK_INTERVAL.as_secs() - elapsed);
+            }
+        }
+    }
+    if let Some(backoff_until) = persisted.backoff_until_epoch {
+        if backoff_until > now_epoch {
+            // Clamp persisted backoff to MAX_RETRY_AFTER so clock jumps or a
+            // hand-edited file cannot stall automatic checks indefinitely.
+            let rem = (backoff_until - now_epoch).min(MAX_RETRY_AFTER.as_secs());
+            wait_secs = wait_secs.max(rem);
+        }
+    }
+    (wait_secs > 0)
+        .then(|| now_inst.checked_add(Duration::from_secs(wait_secs)))
+        .flatten()
+}
+
 struct ManagerInner {
     enabled: bool,
     status: UpdateStatus,
     notes_url: Option<String>,
     last_success: Option<String>,
+    last_success_epoch: Option<u64>,
     cadence: Cadence,
+    /// Earliest instant an automatic check may run based on persisted local
+    /// cadence timestamps; cleared once any check finishes in this process.
+    persisted_not_before: Option<Instant>,
+    state_path: Option<PathBuf>,
     /// Set by the tray action / Settings button; consumed by the next tick.
     pending_manual: bool,
     /// When the last check STARTED. Re-arming a manual request inside
@@ -406,6 +498,7 @@ impl UpdateManager {
                 },
                 notes_url: None,
                 last_success: None,
+                last_success_epoch: None,
                 cadence: Cadence {
                     launch: Instant::now(),
                     last_attempt: None,
@@ -413,6 +506,8 @@ impl UpdateManager {
                     failures: 0,
                     retry_after_override: None,
                 },
+                persisted_not_before: None,
+                state_path: None,
                 pending_manual: false,
                 last_started: None,
             }),
@@ -420,6 +515,39 @@ impl UpdateManager {
             transport,
             current_version,
         }
+    }
+
+    /// Attach a local cadence state file (`last_success_epoch` and
+    /// `backoff_until_epoch` only — zero server tokens/ETags). Fails open if
+    /// the file is missing or unreadable/corrupt.
+    pub fn with_state_path(self, path: PathBuf) -> Self {
+        let now_sys = SystemTime::now();
+        let now_inst = Instant::now();
+        self.load_state_at(path, now_sys, now_inst)
+    }
+
+    fn load_state_at(self, path: PathBuf, now_sys: SystemTime, now_inst: Instant) -> Self {
+        let loaded = load_persisted_cadence(&path);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.state_path = Some(path);
+            inner.cadence.launch = now_inst;
+            if let Some(persisted) = loaded {
+                let now_epoch = now_sys
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Some(epoch) = persisted.last_success_epoch {
+                    if epoch > 0 && epoch <= now_epoch {
+                        inner.last_success_epoch = Some(epoch);
+                        inner.last_success =
+                            Some(format_utc(UNIX_EPOCH + Duration::from_secs(epoch)));
+                    }
+                }
+                inner.persisted_not_before = persisted_not_before(&persisted, now_epoch, now_inst);
+            }
+        }
+        self
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -481,7 +609,15 @@ impl UpdateManager {
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let manual = inner.pending_manual;
-        let auto = inner.enabled && inner.cadence.due(now, jitter, in_flight, capture_busy);
+        let persisted_ready = match inner.persisted_not_before {
+            Some(not_before) => not_before
+                .checked_add(jitter)
+                .is_some_and(|gate| now >= gate),
+            None => true,
+        };
+        let auto = inner.enabled
+            && persisted_ready
+            && inner.cadence.due(now, jitter, in_flight, capture_busy);
         if !manual && !auto {
             return None;
         }
@@ -498,34 +634,61 @@ impl UpdateManager {
     /// Records the outcome; a failure is never recorded as up to date.
     pub fn run_check(&self, _lease: &CheckLease, now_utc: SystemTime) {
         let result = check_once(self.transport.as_ref(), self.current_version);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let attempt = Instant::now();
-        match result {
-            Ok(CheckOutcome::UpToDate { latest }) => {
-                inner.status = UpdateStatus::UpToDate { latest };
-                inner.notes_url = None;
-                inner.last_success = Some(format_utc(now_utc));
-                inner.cadence.last_success = Some(attempt);
-                inner.cadence.last_attempt = Some(attempt);
-                inner.cadence.failures = 0;
-                inner.cadence.retry_after_override = None;
-            }
-            Ok(CheckOutcome::Available { latest, notes_url }) => {
-                inner.status = UpdateStatus::Available { latest };
-                inner.notes_url = Some(notes_url);
-                inner.last_success = Some(format_utc(now_utc));
-                inner.cadence.last_success = Some(attempt);
-                inner.cadence.last_attempt = Some(attempt);
-                inner.cadence.failures = 0;
-                inner.cadence.retry_after_override = None;
-            }
-            Err((reason, retry_after)) => {
-                inner.status = UpdateStatus::Failed { reason };
-                inner.notes_url = None;
-                inner.cadence.last_attempt = Some(attempt);
-                inner.cadence.failures = inner.cadence.failures.saturating_add(1);
-                inner.cadence.retry_after_override = retry_after.filter(|ra| *ra > Duration::ZERO);
-            }
+        let now_epoch = now_utc
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let to_persist = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let attempt = Instant::now();
+            inner.persisted_not_before = None;
+            let persisted = match result {
+                Ok(CheckOutcome::UpToDate { latest }) => {
+                    inner.status = UpdateStatus::UpToDate { latest };
+                    inner.notes_url = None;
+                    inner.last_success = Some(format_utc(now_utc));
+                    inner.last_success_epoch = Some(now_epoch);
+                    inner.cadence.last_success = Some(attempt);
+                    inner.cadence.last_attempt = Some(attempt);
+                    inner.cadence.failures = 0;
+                    inner.cadence.retry_after_override = None;
+                    PersistedCadence {
+                        last_success_epoch: Some(now_epoch),
+                        backoff_until_epoch: None,
+                    }
+                }
+                Ok(CheckOutcome::Available { latest, notes_url }) => {
+                    inner.status = UpdateStatus::Available { latest };
+                    inner.notes_url = Some(notes_url);
+                    inner.last_success = Some(format_utc(now_utc));
+                    inner.last_success_epoch = Some(now_epoch);
+                    inner.cadence.last_success = Some(attempt);
+                    inner.cadence.last_attempt = Some(attempt);
+                    inner.cadence.failures = 0;
+                    inner.cadence.retry_after_override = None;
+                    PersistedCadence {
+                        last_success_epoch: Some(now_epoch),
+                        backoff_until_epoch: None,
+                    }
+                }
+                Err((reason, retry_after)) => {
+                    inner.status = UpdateStatus::Failed { reason };
+                    inner.notes_url = None;
+                    inner.cadence.last_attempt = Some(attempt);
+                    inner.cadence.failures = inner.cadence.failures.saturating_add(1);
+                    inner.cadence.retry_after_override =
+                        retry_after.filter(|ra| *ra > Duration::ZERO);
+                    let backoff_secs = inner.cadence.effective_backoff().as_secs();
+                    PersistedCadence {
+                        last_success_epoch: inner.last_success_epoch,
+                        backoff_until_epoch: Some(now_epoch.saturating_add(backoff_secs)),
+                    }
+                }
+            };
+            inner.state_path.clone().map(|p| (p, persisted))
+        };
+        if let Some((path, persisted)) = to_persist {
+            save_persisted_cadence(&path, &persisted);
         }
     }
 }
@@ -543,7 +706,18 @@ pub fn current_jitter() -> Duration {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    Duration::from_nanos(u64::from(nanos) % MAX_JITTER.as_nanos() as u64)
+    jitter_from_subsec_nanos(nanos)
+}
+
+/// Spread `subsec_nanos` (`0..1_000_000_000`) across the full `[0, MAX_JITTER)`
+/// range using a multiplicative mix so jitter covers 0..300 s without
+/// correlating with wall-clock minute boundaries.
+fn jitter_from_subsec_nanos(subsec_nanos: u32) -> Duration {
+    let mixed = u64::from(subsec_nanos)
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1);
+    let max_ms = MAX_JITTER.as_millis() as u64;
+    Duration::from_millis((mixed >> 16) % max_ms)
 }
 
 /// Format epoch seconds as UTC `YYYY-MM-DD HH:MM UTC` (no chrono dep).
@@ -578,9 +752,23 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Production transport: ureq + rustls, blocking, redirects disabled
 /// (the checker validates hops itself), no User-Agent that identifies the
-/// version, bounded body read, hard timeout. A proxy/TLS policy failure is
-/// a typed failure — never a downgrade to plain HTTP.
+/// version, bounded body read, hard timeout. Reuses a shared `ureq::Agent`
+/// connection pool across redirect hops so the two `github.com` hops share a
+/// TLS session. A proxy/TLS policy failure is a typed failure — never a
+/// downgrade to plain HTTP.
 pub struct UreqTransport;
+
+static SHARED_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+impl UreqTransport {
+    fn agent() -> &'static ureq::Agent {
+        SHARED_AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0) // manual, allowlist-checked hops only
+                .build()
+        })
+    }
+}
 
 /// Parse a `Retry-After` header value (delay-seconds form) into a bounded
 /// [`Duration`] for [`HttpResponse::retry_after`]: values beyond
@@ -600,28 +788,28 @@ impl UpdateTransport for UreqTransport {
         timeout: Duration,
         max_body: usize,
     ) -> Result<HttpResponse, TransportError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(timeout)
-            .redirects(0) // manual, allowlist-checked hops only
-            .build();
-        let resp = match agent.get(url).call() {
+        let resp = match Self::agent().get(url).timeout(timeout).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r, // non-2xx: read headers, map by status
             Err(ureq::Error::Transport(t)) => return Err(map_ureq_transport(&t)),
         };
         let status = resp.status();
+        use std::io::Read;
         if status != 200 {
             let retry_after = resp.header("retry-after").and_then(parse_retry_after);
+            let location = resp.header("location").map(str::to_owned);
+            // Drain tiny redirect/error bodies (bounded) so keep-alive
+            // connections can return to the shared agent pool across hops.
+            let _ = std::io::copy(&mut resp.into_reader().take(1024), &mut std::io::sink());
             return Ok(HttpResponse {
                 status,
-                location: resp.header("location").map(str::to_owned),
+                location,
                 retry_after,
                 body: Vec::new(),
             });
         }
         // Bounded read: take one extra byte so oversize is detectable.
         let mut body = Vec::new();
-        use std::io::Read;
         resp.into_reader()
             .take(max_body as u64 + 1)
             .read_to_end(&mut body)
@@ -636,17 +824,42 @@ impl UpdateTransport for UreqTransport {
 }
 
 /// Heuristic classification of ureq transport errors: DNS resolution is
-/// "offline", certificate/TLS strings are "TLS", everything else
-/// (connection refused, proxy failures, timeouts) is "connection".
+/// "offline", certificate/TLS strings (walking the full `Error::source()`
+/// chain) are "TLS", everything else (connection refused, proxy failures,
+/// timeouts) is "connection".
 fn map_ureq_transport(t: &ureq::Transport) -> TransportError {
     if t.kind() == ureq::ErrorKind::Dns {
         return TransportError::Offline;
     }
-    let msg = t.message().unwrap_or_default().to_lowercase();
-    if msg.contains("certificate") || msg.contains("tls") || msg.contains("rustls") {
+    if error_chain_indicates_tls(t.message(), std::error::Error::source(t)) {
         return TransportError::Tls;
     }
     TransportError::Connection
+}
+
+fn error_chain_indicates_tls(
+    message: Option<&str>,
+    mut source: Option<&(dyn std::error::Error + 'static)>,
+) -> bool {
+    let mentions_tls = |s: &str| {
+        let lower = s.to_lowercase();
+        lower.contains("certificate")
+            || lower.contains("tls")
+            || lower.contains("rustls")
+            || lower.contains("handshake")
+            || lower.contains("unknownissuer")
+            || lower.contains("invalidcertificate")
+    };
+    if message.is_some_and(mentions_tls) {
+        return true;
+    }
+    while let Some(err) = source {
+        if mentions_tls(&err.to_string()) {
+            return true;
+        }
+        source = err.source();
+    }
+    false
 }
 
 /// Counting, scripted transport for tests.
@@ -691,7 +904,14 @@ mod tests {
         format!(r#"{{"version":"{version}","notes_url":"{notes_url}"}}"#).into_bytes()
     }
 
-    const NOTES: &str = "https://github.com/cortexuvula/clip-ocr/releases/tag/v9.9.9";
+    fn notes_for(version: &str) -> String {
+        format!("{TAG_URL_PREFIX}{version}")
+    }
+
+    fn ok_version(version: &str) -> Vec<u8> {
+        ok_body(version, &notes_for(version))
+    }
+
     const CURRENT: &str = "0.3.0";
 
     fn resp(status: u16, body: Vec<u8>) -> Result<HttpResponse, TransportError> {
@@ -730,7 +950,7 @@ mod tests {
 
     #[test]
     fn manifest_with_prerelease_version_is_typed_failure_not_update() {
-        let t = FakeTransport::new(vec![resp(200, ok_body("0.4.0-beta", NOTES))]);
+        let t = FakeTransport::new(vec![resp(200, ok_version("0.4.0-beta"))]);
         assert_eq!(
             check_once(t.as_ref(), CURRENT),
             Err((CheckReason::Unavailable, None))
@@ -817,6 +1037,17 @@ mod tests {
             "https://evil.test/cortexuvula/clip-ocr",
             "https://github.com/other/repo/releases/tag/v0.4.0",
             "https://github.com.evil.test/cortexuvula/clip-ocr",
+            // Non-canonical URLs under the repo prefix must also fail closed at
+            // parse time instead of entering Available and failing on click.
+            "https://github.com/cortexuvula/clip-ocr",
+            "https://github.com/cortexuvula/clip-ocr/releases/latest",
+            "https://github.com/cortexuvula/clip-ocr/releases/tag/0.4.0",
+            "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.4.0?x=1",
+            "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.4.0/../evil",
+            // Mismatched tag vs manifest version must fail closed.
+            "https://github.com/cortexuvula/clip-ocr/releases/tag/v9.9.9",
+            "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.4.0-rc.1",
+            "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.3.0",
         ] {
             let t = FakeTransport::new(vec![resp(200, ok_body("0.4.0", url))]);
             assert_eq!(
@@ -827,16 +1058,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unparseable_current_version_fails_closed_not_uptodate() {
+        for current in ["0.4.5-rc.1", "0.4.5-beta.1", "v0.4.5", "not-a-version", ""] {
+            let t = FakeTransport::new(vec![resp(200, ok_version("0.5.0"))]);
+            assert_eq!(
+                check_once(t.as_ref(), current),
+                Err((CheckReason::Unavailable, None)),
+                "unparseable current version {current:?} must fail closed"
+            );
+        }
+    }
+
     // ---- request discipline ----
 
     #[test]
     fn success_path_makes_exactly_one_request_and_reports_available() {
-        let t = FakeTransport::new(vec![resp(200, ok_body("0.4.0", NOTES))]);
+        let t = FakeTransport::new(vec![resp(200, ok_version("0.4.0"))]);
         assert_eq!(
             check_once(t.as_ref(), CURRENT),
             Ok(CheckOutcome::Available {
                 latest: "0.4.0".into(),
-                notes_url: NOTES.into()
+                notes_url: notes_for("0.4.0"),
             })
         );
         assert_eq!(t.calls.load(Ordering::SeqCst), 1);
@@ -844,7 +1087,7 @@ mod tests {
 
     #[test]
     fn equal_version_reports_up_to_date_not_available() {
-        let t = FakeTransport::new(vec![resp(200, ok_body(CURRENT, NOTES))]);
+        let t = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
         assert_eq!(
             check_once(t.as_ref(), CURRENT),
             Ok(CheckOutcome::UpToDate {
@@ -862,7 +1105,7 @@ mod tests {
                 retry_after: None,
                 body: Vec::new(),
             }),
-            resp(200, ok_body("0.4.0", NOTES)),
+            resp(200, ok_version("0.4.0")),
         ]);
         assert!(check_once(t.as_ref(), CURRENT).is_ok());
         assert_eq!(t.calls.load(Ordering::SeqCst), 2);
@@ -906,7 +1149,48 @@ mod tests {
             check_once(t.as_ref(), CURRENT),
             Err((CheckReason::Unavailable, None))
         );
-        assert!(t.calls.load(Ordering::SeqCst) <= MAX_REDIRECT_HOPS + 1);
+        assert_eq!(t.calls.load(Ordering::SeqCst), MAX_REDIRECT_HOPS + 1);
+    }
+
+    #[test]
+    fn three_allowlisted_redirects_succeed_fourth_fails() {
+        let hop = |url: &str| {
+            Ok(HttpResponse {
+                status: 302,
+                location: Some(url.into()),
+                retry_after: None,
+                body: Vec::new(),
+            })
+        };
+        // Initial GET + 3 redirect hops = 4 total requests -> succeeds.
+        let t3 = FakeTransport::new(vec![
+            hop("https://github.com/hop1"),
+            hop("https://objects.githubusercontent.com/hop2"),
+            hop("https://release-assets.githubusercontent.com/hop3"),
+            resp(200, ok_version("0.4.0")),
+        ]);
+        assert_eq!(
+            check_once(t3.as_ref(), CURRENT),
+            Ok(CheckOutcome::Available {
+                latest: "0.4.0".into(),
+                notes_url: notes_for("0.4.0"),
+            })
+        );
+        assert_eq!(t3.calls.load(Ordering::SeqCst), MAX_REDIRECT_HOPS + 1);
+
+        // 4th redirect exceeds MAX_REDIRECT_HOPS -> fails closed after 4 requests.
+        let t4 = FakeTransport::new(vec![
+            hop("https://github.com/hop1"),
+            hop("https://github.com/hop2"),
+            hop("https://objects.githubusercontent.com/hop3"),
+            hop("https://release-assets.githubusercontent.com/hop4"),
+            resp(200, ok_version("0.4.0")),
+        ]);
+        assert_eq!(
+            check_once(t4.as_ref(), CURRENT),
+            Err((CheckReason::Unavailable, None))
+        );
+        assert_eq!(t4.calls.load(Ordering::SeqCst), MAX_REDIRECT_HOPS + 1);
     }
 
     #[test]
@@ -991,6 +1275,23 @@ mod tests {
     #[test]
     fn cadence_jitter_bounds() {
         assert!(current_jitter() < MAX_JITTER);
+        let mut min = MAX_JITTER;
+        let mut max = Duration::ZERO;
+        for i in 0..1_000u32 {
+            let j = jitter_from_subsec_nanos(i * 999_983);
+            assert!(j < MAX_JITTER, "jitter {j:?} must be < MAX_JITTER");
+            min = min.min(j);
+            max = max.max(j);
+        }
+        // Must span across the full 0..300 s window, not stay stuck under 1 s.
+        assert!(
+            max >= Duration::from_secs(200),
+            "jitter max {max:?} did not span MAX_JITTER"
+        );
+        assert!(
+            min <= Duration::from_secs(100),
+            "jitter min {min:?} unexpectedly skewed high"
+        );
     }
 
     #[test]
@@ -1200,7 +1501,7 @@ mod tests {
                 retry_after: Some(Duration::from_secs(2 * 60 * 60)),
                 body: Vec::new(),
             }),
-            resp(200, ok_body(CURRENT, NOTES)),
+            resp(200, ok_version(CURRENT)),
         ]);
         let m = UpdateManager::with_version(t.clone(), true, CURRENT);
         m.request_manual();
@@ -1247,7 +1548,7 @@ mod tests {
 
     #[test]
     fn manager_single_flight_and_manual_pending() {
-        let t = FakeTransport::new(vec![resp(200, ok_body(CURRENT, NOTES))]);
+        let t = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
         let m = UpdateManager::with_version(t.clone(), false, CURRENT);
         // Manual request while not busy starts exactly one check.
         m.request_manual();
@@ -1278,8 +1579,8 @@ mod tests {
     #[test]
     fn manager_manual_rearm_inside_window_is_ignored() {
         let t = FakeTransport::new(vec![
-            resp(200, ok_body(CURRENT, NOTES)),
-            resp(200, ok_body(CURRENT, NOTES)),
+            resp(200, ok_version(CURRENT)),
+            resp(200, ok_version(CURRENT)),
         ]);
         let m = UpdateManager::with_version(t.clone(), false, CURRENT);
         m.request_manual();
@@ -1301,7 +1602,7 @@ mod tests {
 
     #[test]
     fn manager_deferred_while_capture_busy() {
-        let t = FakeTransport::new(vec![resp(200, ok_body(CURRENT, NOTES))]);
+        let t = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
         let m = UpdateManager::with_version(t.clone(), true, CURRENT);
         m.request_manual();
         assert!(m.tick(Instant::now(), Duration::ZERO, true).is_none());
@@ -1312,13 +1613,13 @@ mod tests {
 
     #[test]
     fn manager_available_keeps_notes_url_and_label() {
-        let t = FakeTransport::new(vec![resp(200, ok_body("0.4.0", NOTES))]);
+        let t = FakeTransport::new(vec![resp(200, ok_version("0.4.0"))]);
         let m = UpdateManager::with_version(t, true, CURRENT);
         m.request_manual();
         let lease = m.tick(Instant::now(), Duration::ZERO, false).unwrap();
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
         assert_eq!(m.status().tray_label(), "Update available: v0.4.0");
-        assert_eq!(m.notes_url().as_deref(), Some(NOTES));
+        assert_eq!(m.notes_url().as_deref(), Some(notes_for("0.4.0").as_str()));
     }
 
     #[test]
@@ -1327,6 +1628,152 @@ mod tests {
         assert_eq!(off.status().tray_label(), "Updates: Off");
         let on = UpdateManager::with_version(FakeTransport::new(vec![]), true, CURRENT);
         assert_eq!(on.status().tray_label(), "Updates: Not checked");
+    }
+
+    // ---- local cadence persistence ----
+
+    #[test]
+    fn manager_persists_last_success_and_defers_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("update-cadence.toml");
+        let check_epoch = 1_786_665_600u64; // 2026-08-14 00:00 UTC
+        let check_time = UNIX_EPOCH + Duration::from_secs(check_epoch);
+
+        let t1 = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
+        let m1 = UpdateManager::with_version(t1, true, CURRENT).with_state_path(state_path.clone());
+        m1.request_manual();
+        let lease = m1.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        m1.run_check(&lease, check_time);
+        drop(lease);
+
+        let contents = std::fs::read_to_string(&state_path).unwrap();
+        assert!(contents.contains(&check_epoch.to_string()));
+        assert!(!contents.contains("etag"));
+
+        // Simulated restart 1 hour later: auto check must defer for the
+        // remaining 23h, while last_success label is immediately restored.
+        let restart_sys = UNIX_EPOCH + Duration::from_secs(check_epoch + 3600);
+        let restart_inst = Instant::now();
+        let t2 = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
+        let m2 = UpdateManager::with_version(t2, true, CURRENT).load_state_at(
+            state_path,
+            restart_sys,
+            restart_inst,
+        );
+        assert_eq!(m2.last_success().as_deref(), Some("2026-08-14 00:00 UTC"));
+        assert!(
+            m2.tick(
+                restart_inst + MIN_DELAY_AFTER_LAUNCH + Duration::from_secs(60),
+                Duration::ZERO,
+                false,
+            )
+            .is_none(),
+            "persisted 24h cadence must suppress immediate post-restart check"
+        );
+        assert!(
+            m2.tick(
+                restart_inst + Duration::from_secs(23 * 3600),
+                Duration::ZERO,
+                false,
+            )
+            .is_some(),
+            "auto check becomes due once the remaining 23h elapses"
+        );
+    }
+
+    #[test]
+    fn manager_persists_backoff_and_ignores_corrupt_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("update-cadence.toml");
+        let fail_epoch = 1_786_665_600u64;
+        let fail_time = UNIX_EPOCH + Duration::from_secs(fail_epoch);
+
+        // 429 with 48h Retry-After persists backoff_until_epoch.
+        let t1 = FakeTransport::new(vec![Ok(HttpResponse {
+            status: 429,
+            location: None,
+            retry_after: Some(Duration::from_secs(48 * 3600)),
+            body: Vec::new(),
+        })]);
+        let m1 = UpdateManager::with_version(t1, true, CURRENT).with_state_path(state_path.clone());
+        m1.request_manual();
+        let lease = m1.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        m1.run_check(&lease, fail_time);
+        drop(lease);
+
+        let restart_sys = UNIX_EPOCH + Duration::from_secs(fail_epoch + 3600);
+        let restart_inst = Instant::now();
+        let m2 = UpdateManager::with_version(FakeTransport::new(vec![]), true, CURRENT)
+            .load_state_at(state_path.clone(), restart_sys, restart_inst);
+        assert!(m2
+            .tick(
+                restart_inst + Duration::from_secs(46 * 3600),
+                Duration::ZERO,
+                false,
+            )
+            .is_none());
+        assert!(m2
+            .tick(
+                restart_inst + Duration::from_secs(47 * 3600),
+                Duration::ZERO,
+                false,
+            )
+            .is_some());
+
+        // Corrupt or unknown-field state file fails open without blocking checks.
+        std::fs::write(&state_path, "not valid toml = = =").unwrap();
+        let m3 = UpdateManager::with_version(FakeTransport::new(vec![]), true, CURRENT)
+            .load_state_at(state_path, restart_sys, restart_inst);
+        assert!(m3.last_success().is_none());
+        assert!(m3
+            .tick(restart_inst + MIN_DELAY_AFTER_LAUNCH, Duration::ZERO, false)
+            .is_some());
+    }
+
+    #[test]
+    fn error_chain_walks_source_to_classify_tls() {
+        #[derive(Debug)]
+        struct Leaf(&'static str);
+        impl std::fmt::Display for Leaf {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Wrapper {
+            inner: Leaf,
+        }
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("io failure")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.inner)
+            }
+        }
+
+        let tls_wrapped = Wrapper {
+            inner: Leaf("invalid peer certificate: UnknownIssuer"),
+        };
+        assert!(error_chain_indicates_tls(
+            Some("connection failed"),
+            Some(&tls_wrapped),
+        ));
+
+        let plain_wrapped = Wrapper {
+            inner: Leaf("connection refused"),
+        };
+        assert!(!error_chain_indicates_tls(
+            Some("connection failed"),
+            Some(&plain_wrapped),
+        ));
+
+        // Shared agent singleton returns the exact same static reference.
+        assert!(std::ptr::eq(UreqTransport::agent(), UreqTransport::agent()));
     }
 
     // ---- time formatting ----

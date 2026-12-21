@@ -10,23 +10,55 @@ pub struct CaptureRect {
 
 pub fn parse_slurp_geometry(s: &str) -> Option<CaptureRect> {
     let s = s.trim();
-    if let Some((pos, size)) = s.split_once(' ') {
+    if s.is_empty() {
+        return None;
+    }
+    // Comma-separated x,y,w,h (tolerates whitespace around commas).
+    if !s.contains('x') && !s.contains('X') {
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() == 4 {
+            return rect_from_parts(parts[0], parts[1], parts[2], parts[3]);
+        }
+        return None;
+    }
+    // Standard slurp format: "x,y WxH"
+    if let Some((pos, size)) = s.split_once(char::is_whitespace) {
         let (x, y) = pos.split_once(',')?;
-        let (w, h) = size.split_once('x')?;
+        let (w, h) = size.trim().split_once('x')?;
         return rect_from_parts(x, y, w, h);
     }
-    if let Some((size, pos)) = s.split_once('+') {
-        // ImageMagick style: WxH+X+Y
-        let (w, h) = size.split_once('x')?;
-        let (x, y) = pos.split_once('+')?;
+    // ImageMagick style: WxH[+-]X[+-]Y (also tolerates WxH+-X+-Y).
+    if let Some((w, rest)) = s.split_once('x') {
+        let offset_idx = rest.find(['+', '-'])?;
+        let h = &rest[..offset_idx];
+        let offsets = &rest[offset_idx..];
+        let (x, y) = split_im_offsets(offsets)?;
         return rect_from_parts(x, y, w, h);
-    }
-    // Comma-separated x,y,w,h
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() == 4 {
-        return rect_from_parts(parts[0], parts[1], parts[2], parts[3]);
     }
     None
+}
+
+/// Parse an ImageMagick offset pair `[+-]X[+-]Y` (also tolerating `+-X+-Y`).
+fn split_im_offsets(s: &str) -> Option<(&str, &str)> {
+    fn take_signed(input: &str) -> Option<(&str, &str)> {
+        let rest = input.strip_prefix('+').unwrap_or(input);
+        let (sign_len, digits) = if let Some(after_minus) = rest.strip_prefix('-') {
+            (1, after_minus)
+        } else if input.starts_with('+') {
+            (0, rest)
+        } else {
+            return None;
+        };
+        let digit_len = digits.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            return None;
+        }
+        let total = sign_len + digit_len;
+        Some((&rest[..total], &rest[total..]))
+    }
+    let (x, tail) = take_signed(s)?;
+    let (y, rem) = take_signed(tail)?;
+    rem.is_empty().then_some((x, y))
 }
 
 /// Build a rect from string parts, rejecting negatives for width/height.
@@ -82,7 +114,13 @@ pub fn is_png(bytes: &[u8]) -> bool {
 pub const PROGRESS_WIDTH: f64 = 220.0;
 
 pub fn indicator_position(mon_x: i32, mon_y: i32, mon_width: u32, scale: f64) -> (f64, f64) {
-    let scale = if scale < 0.01 { 0.01 } else { scale };
+    let scale = if !scale.is_finite() {
+        1.0
+    } else if scale < 0.01 {
+        0.01
+    } else {
+        scale
+    };
     let phys_w = PROGRESS_WIDTH * scale;
     let logical_x = (mon_x as f64 + (mon_width as f64 - phys_w) / 2.0) / scale;
     let logical_y = mon_y as f64 / scale + 24.0;
@@ -204,10 +242,12 @@ pub fn monitor_local_crop(
     }
     let (idx, monitor) = monitors.iter().enumerate().find(|(_, m)| {
         // Origin monitor = the monitor containing the selection's origin.
-        selection.x >= m.x
-            && selection.y >= m.y
-            && selection.x < m.x.saturating_add(m.width as i32)
-            && selection.y < m.y.saturating_add(m.height as i32)
+        // Edge math in i64: casting u32 extent to i32 wraps negative above
+        // i32::MAX, and i32::saturating_add clips valid origins at i32::MAX.
+        i64::from(selection.x) >= i64::from(m.x)
+            && i64::from(selection.y) >= i64::from(m.y)
+            && i64::from(selection.x) < i64::from(m.x) + i64::from(m.width)
+            && i64::from(selection.y) < i64::from(m.y) + i64::from(m.height)
     })?;
     let local = CaptureRect {
         x: selection.x.checked_sub(monitor.x)?,
@@ -228,9 +268,55 @@ pub fn monitor_local_crop(
     Some((idx, local))
 }
 
-/// The image half of capture_screen_region_png, ready for future platform
-/// CaptureDevice implementations. Reject partial crops: never silently truncate a
-/// cross-monitor drag. Preserve the lineage's alpha-force and in-memory PNG.
+/// Crop `local` out of a tightly-packed RGBA8 `frame_w × frame_h` buffer in a
+/// single pass, forcing alpha to 255. Returns `None` if `region_preflight`
+/// rejects the frame/selection or `raw_rgba.len() != frame_w * frame_h * 4`.
+pub fn crop_rgba_opaque(
+    frame_w: u32,
+    frame_h: u32,
+    raw_rgba: &[u8],
+    local: CaptureRect,
+) -> Option<Vec<u8>> {
+    if !region_preflight(frame_w, frame_h, local) {
+        return None;
+    }
+    let expected = usize::try_from(u64::from(frame_w) * u64::from(frame_h) * 4).ok()?;
+    if raw_rgba.len() != expected {
+        return None;
+    }
+    let src_stride = (frame_w as usize) * 4;
+    let dst_stride = (local.width as usize) * 4;
+    let x_off = (local.x as usize) * 4;
+    let y_start = local.y as usize;
+    let rows = local.height as usize;
+    let mut out = Vec::with_capacity(dst_stride * rows);
+    for row in 0..rows {
+        let start = (y_start + row) * src_stride + x_off;
+        let dst_start = out.len();
+        out.extend_from_slice(&raw_rgba[start..start + dst_stride]);
+        for px in out[dst_start..].as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    Some(out)
+}
+
+fn encode_fast_rgba_png(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Vec<u8>, crate::core::Failure> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|_| crate::core::Failure::Capture)?;
+    Ok(png)
+}
+
+/// Crop `local` from `image`, force alpha to 255, and encode as a fast
+/// in-memory PNG. Rejects partial crops rather than silently truncating.
 pub fn capture_screen_region_png(
     image: &image::RgbaImage,
     local: CaptureRect,
@@ -247,53 +333,40 @@ pub fn capture_screen_region_png(
     for pixel in cropped.pixels_mut() {
         pixel.0[3] = 255;
     }
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(cropped)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|_| crate::core::Failure::Capture)?;
-    Ok(png.into_inner())
+    encode_fast_rgba_png(cropped.width(), cropped.height(), cropped.as_raw())
 }
 
-/// Encode a tightly-packed RGBA8 buffer as an opaque PNG. Used by the Windows
-/// capture path (WinRT frames arrive as raw RGBA8). Rejects a byte count that
-/// does not match `width * height * 4` and forces alpha to 255, mirroring
-/// [`capture_screen_region_png`].
+/// Encode a tightly-packed RGBA8 buffer as an opaque fast PNG. Rejects
+/// zero/oversized dimensions (`MAX_DIMENSION` / `MAX_PIXELS`) or a byte count
+/// that does not match `width * height * 4`, and forces alpha to 255.
 pub fn rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, crate::core::Failure> {
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > crate::core::MAX_PIXELS {
+    if width == 0
+        || height == 0
+        || width > crate::core::MAX_DIMENSION
+        || height > crate::core::MAX_DIMENSION
+        || u64::from(width) * u64::from(height) > crate::core::MAX_PIXELS
+    {
         return Err(crate::core::Failure::Capture);
     }
     let expected = (u64::from(width) * u64::from(height) * 4) as usize;
     if rgba.len() != expected {
         return Err(crate::core::Failure::Capture);
     }
-    let mut image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or(crate::core::Failure::Capture)?;
-    for pixel in image.pixels_mut() {
-        pixel.0[3] = 255;
+    let mut opaque = rgba.to_vec();
+    for px in opaque.as_chunks_mut::<4>().0 {
+        px[3] = 255;
     }
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|_| crate::core::Failure::Capture)?;
-    Ok(png.into_inner())
+    encode_fast_rgba_png(width, height, &opaque)
 }
 
-/// Platform selector boundary reserved for per-monitor overlays. The macOS
-/// CaptureDevice uses the system picker, and Linux/Windows currently fail with an
-/// explicit unsupported outcome rather than a silently wrong union overlay.
+/// Platform selector boundary for per-monitor region overlays (implemented by
+/// `Win32RegionSelector` on Windows).
 #[async_trait::async_trait]
 pub trait OverlaySelector: Send + Sync {
     async fn select(
         &self,
         monitors: &[CaptureRect],
     ) -> Result<Option<CaptureRect>, crate::core::Failure>;
-}
-pub struct UnsupportedOverlay;
-#[async_trait::async_trait]
-impl OverlaySelector for UnsupportedOverlay {
-    async fn select(&self, _: &[CaptureRect]) -> Result<Option<CaptureRect>, crate::core::Failure> {
-        Err(crate::core::Failure::Unsupported)
-    }
 }
 
 #[cfg(test)]
@@ -450,6 +523,52 @@ mod tests {
             Some(CaptureRect {
                 x: 10,
                 y: 20,
+                width: 300,
+                height: 400
+            })
+        );
+        // Space-padded comma lists and negative ImageMagick offsets.
+        assert_eq!(
+            parse_slurp_geometry("10, 20, 300, 400"),
+            Some(CaptureRect {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 400
+            })
+        );
+        assert_eq!(
+            parse_slurp_geometry("300x400-100+20"),
+            Some(CaptureRect {
+                x: -100,
+                y: 20,
+                width: 300,
+                height: 400
+            })
+        );
+        assert_eq!(
+            parse_slurp_geometry("300x400+10-20"),
+            Some(CaptureRect {
+                x: 10,
+                y: -20,
+                width: 300,
+                height: 400
+            })
+        );
+        assert_eq!(
+            parse_slurp_geometry("300x400-100-200"),
+            Some(CaptureRect {
+                x: -100,
+                y: -200,
+                width: 300,
+                height: 400
+            })
+        );
+        assert_eq!(
+            parse_slurp_geometry("300x400+-10+-20"),
+            Some(CaptureRect {
+                x: -10,
+                y: -20,
                 width: 300,
                 height: 400
             })
@@ -738,6 +857,64 @@ mod tests {
     }
 
     #[test]
+    fn monitor_local_crop_handles_extreme_u32_and_i32_max_bounds() {
+        // u32::MAX extent must not wrap negative when cast to i32.
+        let huge = [CaptureRect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: u32::MAX,
+        }];
+        assert_eq!(
+            monitor_local_crop(
+                &huge,
+                CaptureRect {
+                    x: 100,
+                    y: 200,
+                    width: 50,
+                    height: 60,
+                }
+            ),
+            Some((
+                0,
+                CaptureRect {
+                    x: 100,
+                    y: 200,
+                    width: 50,
+                    height: 60,
+                }
+            ))
+        );
+        // Monitor spanning past i32::MAX must still match an origin at i32::MAX.
+        let high_origin = [CaptureRect {
+            x: i32::MAX - 10,
+            y: i32::MAX - 10,
+            width: 100,
+            height: 100,
+        }];
+        assert_eq!(
+            monitor_local_crop(
+                &high_origin,
+                CaptureRect {
+                    x: i32::MAX,
+                    y: i32::MAX,
+                    width: 10,
+                    height: 10,
+                }
+            ),
+            Some((
+                0,
+                CaptureRect {
+                    x: 10,
+                    y: 10,
+                    width: 10,
+                    height: 10,
+                }
+            ))
+        );
+    }
+
+    #[test]
     fn drag_clamped_at_monitor_edge_crops_exactly_to_the_edge() {
         // End-to-end mapping: a drag that runs past the monitor edge is
         // clamped by constrained_drag, and the clamped selection maps to a
@@ -880,9 +1057,11 @@ mod tests {
     }
 
     #[test]
-    fn indicator_position_never_divides_by_zero() {
-        let (x, y) = indicator_position(0, 0, 1920, 0.0);
-        assert!(x.is_finite() && y.is_finite());
+    fn indicator_position_never_divides_by_zero_or_returns_nan() {
+        for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (x, y) = indicator_position(0, 0, 1920, bad_scale);
+            assert!(x.is_finite() && y.is_finite(), "scale {bad_scale:?}");
+        }
     }
 
     #[test]
@@ -917,9 +1096,66 @@ mod tests {
             decoded.pixels().collect::<Vec<_>>()[1].0,
             [200, 201, 202, 255]
         );
-        // Wrong byte count for the declared dimensions is rejected.
+        // Wrong byte count, zero dimensions, or exceeding MAX_DIMENSION are rejected.
         assert!(rgba_to_png(2, 1, &data[..4]).is_err());
         assert!(rgba_to_png(0, 1, &data).is_err());
         assert!(rgba_to_png(1, 0, &data).is_err());
+        assert!(rgba_to_png(crate::core::MAX_DIMENSION + 1, 1, &[]).is_err());
+        assert!(rgba_to_png(1, crate::core::MAX_DIMENSION + 1, &[]).is_err());
+    }
+
+    #[test]
+    fn crop_rgba_opaque_extracts_subrect_and_forces_alpha() {
+        // 4x3 frame where pixel (x, y) = [x, y, 42, 0].
+        let mut frame = Vec::with_capacity(4 * 3 * 4);
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                frame.extend_from_slice(&[x, y, 42, 0]);
+            }
+        }
+        let cropped = crop_rgba_opaque(
+            4,
+            3,
+            &frame,
+            CaptureRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cropped,
+            vec![
+                1, 1, 42, 255, 2, 1, 42, 255, // row y=1
+                1, 2, 42, 255, 2, 2, 42, 255, // row y=2
+            ]
+        );
+        // Out-of-bounds crop or wrong buffer length returns None.
+        assert!(crop_rgba_opaque(
+            4,
+            3,
+            &frame,
+            CaptureRect {
+                x: 3,
+                y: 0,
+                width: 2,
+                height: 1,
+            }
+        )
+        .is_none());
+        assert!(crop_rgba_opaque(
+            4,
+            3,
+            &frame[..16],
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+            }
+        )
+        .is_none());
     }
 }

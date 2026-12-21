@@ -9,8 +9,9 @@
 /// touching a window this process does not own.
 ///
 /// An inherited console is left alone: a `--capture-ocr` caller is waiting for
-/// JSON on it, and its cold-start spawn shares that console rather than owning
-/// one. Only the resident (no arguments) reaches this.
+/// JSON on it, while cold-start spawns from `ipc::named_client` pass
+/// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` so they attach to no console
+/// at all. Only the resident (no arguments) reaches this.
 #[cfg(windows)]
 fn detach_owned_console() {
     use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};

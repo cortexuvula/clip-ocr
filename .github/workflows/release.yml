@@ -25,6 +25,7 @@ jobs:
     outputs:
       release_id: ${{ steps.create-release.outputs.result }}
       version: ${{ steps.get_version.outputs.VERSION }}
+      is_prerelease: ${{ steps.get_version.outputs.IS_PRERELEASE }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -46,13 +47,54 @@ jobs:
             echo "::error::Invalid version '$VERSION' (expected vX.Y.Z, e.g. v0.1.0)"
             exit 1
           fi
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> $GITHUB_OUTPUT
+
+      - name: Validate version consistency
+        env:
+          RELEASE_VERSION: ${{ steps.get_version.outputs.VERSION }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import tomllib
+
+          tag = os.environ["RELEASE_VERSION"]
+          with open("src-tauri/Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["package"]["version"]
+          with open("src-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
+              tauri_ver = json.load(f)["version"]
+
+          if cargo_ver != tauri_ver:
+              print(
+                  f"::error::Version mismatch: src-tauri/Cargo.toml has '{cargo_ver}' "
+                  f"but src-tauri/tauri.conf.json has '{tauri_ver}'",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          expected_tag = f"v{cargo_ver}"
+          if tag != expected_tag:
+              print(
+                  f"::error::Release tag '{tag}' does not match expected '{expected_tag}' "
+                  f"from src-tauri/Cargo.toml",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
 
       - name: Create release
         id: create-release
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
           RELEASE_VERSION: ${{ steps.get_version.outputs.VERSION }}
+          IS_PRERELEASE: ${{ steps.get_version.outputs.IS_PRERELEASE }}
         with:
           script: |
             const tag = process.env.RELEASE_VERSION;
@@ -137,6 +179,7 @@ jobs:
             // target_commitish is unused when the tag already exists (tag
             // pushes), so this only pins NEW (workflow_dispatch) tags —
             // to the commit this run checked out and built.
+            const isPrerelease = process.env.IS_PRERELEASE === 'true';
             const { data } = await github.rest.repos.createRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -144,27 +187,32 @@ jobs:
               target_commitish: context.sha,
               name: `ClipOCR ${tag}`,
               draft: true,
-              prerelease: false
+              prerelease: isPrerelease
             });
             return data.id;
 
       # Update-check manifest: written from the tag and uploaded with the
-      # other assets. The client (src-tauri/src/update.rs) fetches
-      # releases/latest/download/latest.json — a missing asset keeps
+      # other assets for stable releases only (prereleases skip latest.json
+      # and are marked prerelease:true so releases/latest/download/latest.json
+      # is never broken for stable users). The client (src-tauri/src/update.rs)
+      # fetches releases/latest/download/latest.json — a missing asset keeps
       # failing CLOSED client-side (typed "check failed"), never crashes.
       - name: Upload latest.json
+        if: steps.get_version.outputs.IS_PRERELEASE != 'true'
         env:
           RELEASE_VERSION: ${{ steps.get_version.outputs.VERSION }}
+          RELEASE_ID: ${{ steps.create-release.outputs.result }}
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             const tag = process.env.RELEASE_VERSION;
+            const releaseId = Number(process.env.RELEASE_ID);
             const version = tag.replace(/^v/, '');
             const notes_url = `https://github.com/${context.repo.owner}/${context.repo.repo}/releases/tag/${tag}`;
             await github.rest.repos.uploadReleaseAsset({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: ${{ steps.create-release.outputs.result }},
+              release_id: releaseId,
               name: 'latest.json',
               data: JSON.stringify({ version, notes_url }, null, 2) + "\n",
               headers: { 'content-type': 'application/json' }
@@ -207,16 +255,19 @@ jobs:
             tesseract-ocr \
             tesseract-ocr-eng
 
+      - name: Frontend JS syntax check
+        run: node --check ui/app.js
+
       - name: Rust formatting check
         run: cargo fmt --all -- --check
         working-directory: src-tauri
 
       - name: Rust clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 
       - name: Rust tests
-        run: cargo test
+        run: cargo test --locked
         working-directory: src-tauri
 
   build-release:
@@ -249,6 +300,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch as of pinning
         with:
+          components: clippy
           targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
 
       - name: Rust cache
@@ -271,6 +323,14 @@ jobs:
             libleptonica-dev \
             tesseract-ocr \
             tesseract-ocr-eng
+
+      - name: Rust clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: src-tauri
+
+      - name: Rust tests
+        run: cargo test --locked
+        working-directory: src-tauri
 
       # macOS universal binary (arm64 + x86_64), signed with Developer ID and
       # notarized. Tauri's notarization env: APPLE_API_KEY = the ASC Key ID
@@ -328,16 +388,75 @@ jobs:
     name: Publish Release
     needs: [create-release, build-release, quality-gate]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      - name: Generate and upload SHA256SUMS.txt
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const crypto = require('crypto');
+            const releaseId = Number(process.env.RELEASE_ID);
+            const allAssets = await github.paginate(
+              github.rest.repos.listReleaseAssets,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: releaseId,
+                per_page: 100
+              }
+            );
+            // Remove any prior SHA256SUMS.txt before regenerating (e.g. rerun).
+            for (const existing of allAssets.filter((a) => a.name === 'SHA256SUMS.txt')) {
+              await github.rest.repos.deleteReleaseAsset({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                asset_id: existing.id
+              });
+            }
+            const targets = allAssets
+              .filter((a) => a.name !== 'SHA256SUMS.txt')
+              .sort((a, b) => a.name.localeCompare(b.name, 'en'));
+            if (targets.length === 0) {
+              core.setFailed('No release assets found to checksum before publishing.');
+              return;
+            }
+            const lines = [];
+            for (const asset of targets) {
+              const res = await github.rest.repos.getReleaseAsset({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                asset_id: asset.id,
+                headers: { accept: 'application/octet-stream' }
+              });
+              const bytes = Buffer.isBuffer(res.data)
+                ? res.data
+                : Buffer.from(res.data);
+              const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+              lines.push(`${digest}  ${asset.name}`);
+            }
+            const manifest = lines.join('\n') + '\n';
+            await github.rest.repos.uploadReleaseAsset({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: releaseId,
+              name: 'SHA256SUMS.txt',
+              data: manifest,
+              headers: { 'content-type': 'text/plain; charset=utf-8' }
+            });
+
+      - name: Publish release
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             await github.rest.repos.updateRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: ${{ needs.create-release.outputs.release_id }},
+              release_id: Number(process.env.RELEASE_ID),
               draft: false
             });

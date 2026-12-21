@@ -117,7 +117,10 @@ fn tesseract_reads_synthetic_text_and_reports_no_fabricated_confidence() {
     }
     let result = create(EngineId::Tesseract)
         .unwrap()
-        .recognize(&synthetic_text_png(), "en-US")
+        .recognize(
+            &CapturedImage::from_png(synthetic_text_png()),
+            &RecognizeOptions::new("en-US"),
+        )
         .expect("the Linux engine must initialize with the installed English model");
     assert_recognized_text(&result);
     assert_eq!(result.confidence, None);
@@ -142,7 +145,10 @@ fn an_unusable_tessdata_prefix_does_not_break_ocr() {
     );
     let result = create(EngineId::Tesseract)
         .unwrap()
-        .recognize(&synthetic_text_png(), "eng")
+        .recognize(
+            &CapturedImage::from_png(synthetic_text_png()),
+            &RecognizeOptions::new("eng"),
+        )
         .expect("OCR must resolve tessdata explicitly when the library default is unusable");
     assert_recognized_text(&result);
 }
@@ -169,10 +175,10 @@ fn resolved_datapath_holds_the_requested_language() {
     );
 }
 
-struct Captured(Vec<u8>);
+struct Captured(CapturedImage);
 #[async_trait::async_trait]
 impl CaptureDevice for Captured {
-    async fn capture(&self) -> Result<Vec<u8>, CaptureError> {
+    async fn capture(&self) -> Result<CapturedImage, CaptureError> {
         Ok(self.0.clone())
     }
 }
@@ -197,7 +203,7 @@ async fn pipeline_copies_text_recognized_by_the_real_engine() {
     }
     let clipboard = Arc::new(Recorded::default());
     let pipeline = Pipeline::new(
-        Arc::new(Captured(synthetic_text_png())),
+        Arc::new(Captured(CapturedImage::from_png(synthetic_text_png()))),
         create(EngineId::Tesseract).unwrap(),
         clipboard.clone(),
     );
@@ -255,8 +261,12 @@ fn relocated_language_uses_explicit_datapath_even_when_prefix_is_a_file() {
     // libtesseract's TESSDATA_PREFIX (a file) can find this alias.
     let dirs =
         crate::tessdata::search_dirs_in(data.parent(), &[], &root.path().join("missing-versions"));
-    let result = linux::recognize_in(&synthetic_text_png(), ALIAS, &dirs)
-        .expect("the resolved relocated model must reach Tesseract initialization");
+    let result = linux::recognize_in(
+        &CapturedImage::from_png(synthetic_text_png()),
+        &RecognizeOptions::new(ALIAS),
+        &dirs,
+    )
+    .expect("the resolved relocated model must reach Tesseract initialization");
     assert_recognized_text(&result);
 }
 
@@ -275,8 +285,12 @@ fn unresolved_discovery_preserves_the_working_library_default() {
     // Simulate a layout outside ClipOCR's known directories. Tesseract can still
     // load a local model through its own lookup, so None fallback is intentional.
     assert!(linux::datapath_for(&[], ALIAS).is_none());
-    let result = linux::recognize_in(&synthetic_text_png(), ALIAS, &[])
-        .expect("no discovered match must leave the library's own valid lookup available");
+    let result = linux::recognize_in(
+        &CapturedImage::from_png(synthetic_text_png()),
+        &RecognizeOptions::new(ALIAS),
+        &[],
+    )
+    .expect("no discovered match must leave the library's own valid lookup available");
     assert_recognized_text(&result);
 }
 
@@ -379,4 +393,55 @@ fn normalize_never_falls_back_to_english_for_an_unknown_tag() {
             "{tag:?} must not be rewritten to English as a silent fall-back"
         );
     }
+}
+
+#[test]
+fn empty_tessdata_prefix_is_treated_as_unset() {
+    require_english_data();
+    if run_isolated(
+        "empty_tessdata_prefix_is_treated_as_unset",
+        Path::new(""),
+        None,
+    ) {
+        return;
+    }
+    assert_eq!(linux::env_prefix(), None);
+    let result = create(EngineId::Tesseract)
+        .unwrap()
+        .recognize(
+            &CapturedImage::from_png(synthetic_text_png()),
+            &RecognizeOptions::new("eng"),
+        )
+        .expect("empty TESSDATA_PREFIX must be ignored rather than breaking OCR");
+    assert_recognized_text(&result);
+}
+
+#[test]
+fn custom_uppercase_and_hyphenated_traineddata_prefers_exact_match_before_normalize() {
+    let source = require_english_data().join("eng.traineddata");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("tessdata");
+    std::fs::create_dir(&dir).unwrap();
+    for custom in ["MyModel", "en-custom"] {
+        std::fs::copy(&source, dir.join(format!("{custom}.traineddata"))).unwrap();
+        let result = linux::recognize_in(
+            &CapturedImage::from_png(synthetic_text_png()),
+            &RecognizeOptions::new(custom),
+            std::slice::from_ref(&dir),
+        )
+        .expect("exact installed traineddata stem must not be corrupted by normalize");
+        assert_recognized_text(&result);
+    }
+    let multi = RecognizeOptions {
+        language: "MyModel".into(),
+        secondary_languages: vec!["en-custom".into()],
+        min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+    };
+    let result = linux::recognize_in(
+        &CapturedImage::from_png(synthetic_text_png()),
+        &multi,
+        std::slice::from_ref(&dir),
+    )
+    .expect("multi-language Tesseract recognition must join installed secondary packs");
+    assert_recognized_text(&result);
 }

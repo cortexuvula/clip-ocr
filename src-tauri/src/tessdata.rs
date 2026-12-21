@@ -55,8 +55,12 @@ pub fn has_language(dir: &Path, lang: &str) -> bool {
 }
 
 /// Parse `TESSDATA_PREFIX` the way tesseract does, accepting both the tessdata
-/// directory itself and a parent that contains a `tessdata` child.
+/// directory itself and a parent that contains a `tessdata` child. Empty values
+/// are ignored rather than turned into relative CWD lookups.
 fn prefix_candidates(prefix: &Path) -> Vec<PathBuf> {
+    if prefix.as_os_str().is_empty() {
+        return Vec::new();
+    }
     let mut dirs = vec![prefix.to_path_buf()];
     let nested = prefix.join("tessdata");
     if nested != prefix {
@@ -73,6 +77,29 @@ pub fn search_dirs(env_prefix: Option<&Path>) -> Vec<PathBuf> {
     search_dirs_in(env_prefix, &candidates, Path::new(VERSIONED_PARENT))
 }
 
+/// Order discovered `<parent>/<version>/tessdata` directories deterministically
+/// so higher numeric versions (e.g., `10.2` > `9.1` > `5` > `4.00`) sort first,
+/// followed by non-numeric directory names in reverse lexical order.
+fn version_sort_key(dir: &Path) -> (bool, Vec<u64>, String) {
+    let label = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let numeric: Option<Vec<u64>> = (!label.is_empty())
+        .then(|| {
+            label
+                .split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect()
+        })
+        .flatten();
+    match numeric {
+        Some(parts) => (true, parts, label),
+        None => (false, Vec::new(), label),
+    }
+}
+
 /// The production search algorithm with explicit host paths. Tests supply a
 /// private filesystem tree, not the build machine's /usr layout or environment.
 pub fn search_dirs_in(
@@ -86,12 +113,13 @@ pub fn search_dirs_in(
     }
     dirs.extend_from_slice(candidates);
     if let Ok(entries) = std::fs::read_dir(versioned_parent) {
-        for entry in entries.flatten() {
-            let dir = entry.path().join("tessdata");
-            if dir.is_dir() {
-                dirs.push(dir);
-            }
-        }
+        let mut versioned: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("tessdata"))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        versioned.sort_by_key(|a| std::cmp::Reverse(version_sort_key(a)));
+        dirs.extend(versioned);
     }
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
@@ -275,5 +303,35 @@ mod tests {
         let langs = languages_in(&[first, second]);
         assert_eq!(langs, vec!["eng".to_owned()]);
         assert_eq!(languages_in(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn empty_environment_prefix_is_ignored_without_cwd_lookup() {
+        let t = tempfile::tempdir().unwrap();
+        let fallback = dir_with(&t.path().join("static"), &["eng"]);
+        let scan_root = t.path().join("versions");
+        let dirs = search_dirs_in(
+            Some(Path::new("")),
+            std::slice::from_ref(&fallback),
+            &scan_root,
+        );
+        assert_eq!(dirs, vec![fallback.clone()]);
+        assert!(!dirs.iter().any(|d| d.as_os_str().is_empty()));
+        assert!(!dirs.iter().any(|d| d == Path::new("tessdata")));
+        assert_eq!(resolve_in(&dirs, "eng"), Some(fallback));
+    }
+
+    #[test]
+    fn versioned_scan_sorts_newest_version_first() {
+        let t = tempfile::tempdir().unwrap();
+        let versions = t.path().join("versions");
+        let v4 = dir_with(&versions.join("4.00").join("tessdata"), &["eng"]);
+        let v5 = dir_with(&versions.join("5").join("tessdata"), &["eng"]);
+        let v9 = dir_with(&versions.join("9.1").join("tessdata"), &["eng"]);
+        let v10 = dir_with(&versions.join("10.2").join("tessdata"), &["eng"]);
+        let custom = dir_with(&versions.join("custom").join("tessdata"), &["eng"]);
+        let dirs = search_dirs_in(None, &[], &versions);
+        assert_eq!(dirs, vec![v10.clone(), v9, v5, v4, custom]);
+        assert_eq!(resolve_in(&dirs, "eng"), Some(v10));
     }
 }

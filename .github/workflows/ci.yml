@@ -59,13 +59,16 @@ jobs:
             tesseract-ocr \
             tesseract-ocr-eng
 
+      - name: Frontend JS syntax check
+        if: matrix.os == 'ubuntu-24.04'
+        run: node --check ui/app.js
+
       - name: Rust formatting check
         if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all -- --check
         working-directory: src-tauri
 
       - name: Rust clippy
-        if: matrix.os == 'ubuntu-24.04'
         run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 

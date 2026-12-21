@@ -6,6 +6,10 @@ use async_trait::async_trait;
 use std::path::PathBuf;
 use std::{path::Path, sync::Arc, time::Duration};
 pub const REQUEST: &[u8] = b"--capture-ocr\n";
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(640);
+const COLD_START_TIMEOUT: Duration = Duration::from_secs(20);
+const COLD_START_POLL: Duration = Duration::from_millis(50);
 pub fn wants_capture(args: &[String]) -> bool {
     args.len() == 2 && args[1] == "--capture-ocr"
 }
@@ -37,14 +41,36 @@ pub fn bind(root: &Path) -> Result<std::os::unix::net::UnixListener, Failure> {
     Ok(listener)
 }
 #[cfg(unix)]
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+#[cfg(unix)]
 pub async fn serve(listener: std::os::unix::net::UnixListener, handler: Arc<dyn RequestHandler>) {
     let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
         return;
     };
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            break;
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) if is_transient_accept_error(&err) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(_) => break,
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(stream);
@@ -113,10 +139,10 @@ fn connect_or_launch(
         if let Ok(stream) = UnixStream::connect(&path) {
             return Ok(stream);
         }
-        if start.elapsed() > Duration::from_secs(20) {
+        if start.elapsed() > COLD_START_TIMEOUT {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(COLD_START_POLL);
     }
 }
 #[cfg(unix)]
@@ -139,8 +165,8 @@ pub fn client(root: &Path) -> Outcome {
     let Ok(mut stream) = connection else {
         return fail();
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(640)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     if stream.write_all(REQUEST).is_err() || stream.shutdown(std::net::Shutdown::Write).is_err() {
         return fail();
     }
@@ -152,91 +178,57 @@ pub fn client(root: &Path) -> Outcome {
     serde_json::from_slice(&bytes).unwrap_or_else(|_| fail())
 }
 
-/// Short bounded probe for ONE byte past a matching request. The pipe
-/// transport delivers no EOF, so this is how `REQUEST + junk` fails closed
-/// without buffering it: legit clients never send a 15th byte, making the
-/// probe window invisible to them.
+/// Maximum request frame read in one message (well above `REQUEST.len()`).
+/// On Windows `PipeMode::Message`, any single write exceeding this triggers
+/// `ERROR_MORE_DATA` (234), rejecting oversized requests immediately with
+/// zero extra-byte probe delay.
 #[cfg(any(windows, test))]
-const EXTRA_BYTE_PROBE: Duration = Duration::from_millis(100);
+const MAX_REQUEST_FRAME: usize = 64;
 
 /// Hard deadline for one request exchange; mirrors the Unix socket server's
-/// 2s read deadline (and bounds a client that withholds part of the request).
+/// 2s read deadline (and bounds a silent client that withholds its request).
 #[cfg(any(windows, test))]
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
-/// Pause after an instance is consumed before the loop creates the next one.
-/// On the real Windows transport (tokio 1.53 + mio IOCP), a connect+read-
-/// to-EOF exchange leaves the disconnect completion draining through the
-/// reactor: re-creating with FILE_FLAG_FIRST_PIPE_INSTANCE immediately after
-/// dropping the instance fails with ERROR_ACCESS_DENIED ("pipe exists") until
-/// that completion is delivered. Verified on the Windows host: 10ms of
-/// reactor drain is sufficient; 25ms gives headroom while staying imperceptible
-/// between CLI invocations.
+/// Pause after an instance creation attempt fails before retrying.
 #[cfg(any(windows, test))]
 const PIPE_RECYCLE_PAUSE: Duration = Duration::from_millis(25);
 
-/// Total attempts (initial + retries) to (re)create the pipe instance
-/// before `serve_blocking` gives up. A create can transiently fail with
-/// ERROR_ACCESS_DENIED while the previous instance's disconnect
-/// completion is still draining past [`PIPE_RECYCLE_PAUSE`] under load;
-/// giving up on the first failure would kill IPC until app restart.
+/// Total attempts (initial + retries) to bind the initial pipe instance
+/// before `serve_blocking_with_ready` fails closed.
 #[cfg(any(windows, test))]
 const PIPE_CREATE_ATTEMPTS: u32 = 4;
 
-/// Bounded responder behind the Windows named-pipe server (and the duplex
-/// streams in tests, which satisfy the same AsyncRead + AsyncWrite contract
-/// as a NamedPipeServer). That transport has NO half-close — the real CLI
-/// writes the request, shutdown()s (a flush, never an EOF), and waits — so
-/// the read must complete on the FIXED request size alone: read exactly
-/// REQUEST.len() bytes within REQUEST_DEADLINE, byte-compare, then prove the
-/// stream ended with a one-byte probe before dispatching. The reply is
-/// written (bounded) before returning so the caller can rebind — unless the
-/// read itself died on a client disconnect, where no reader remains and
-/// replying would only poison the next instance create.
+/// Bounded message-framed responder behind the Windows named-pipe server (and
+/// duplex streams in tests, which satisfy the same AsyncRead + AsyncWrite
+/// contract as a NamedPipeServer). On Windows the pipe is created in
+/// `PipeMode::Message`, so a single `read(&mut buf)` delivers the exact client
+/// write boundary (or `ERROR_MORE_DATA` if larger than `MAX_REQUEST_FRAME`),
+/// eliminating any post-request probe sleep while still failing closed on
+/// `REQUEST + junk`.
 #[cfg(any(windows, test))]
 async fn respond_bounded<S>(mut stream: S, handler: Arc<dyn RequestHandler>) -> Outcome
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut request = [0u8; REQUEST.len()];
-    let read = tokio::time::timeout(REQUEST_DEADLINE, stream.read_exact(&mut request)).await;
-    // A read that ended on a transport-level disconnect means the client is
-    // GONE (a connect-and-drop probe is the canonical case): no reader
-    // remains for a reply, and on the Windows pipe transport writing into
-    // the just-disconnected instance succeeds into the kernel buffer and
-    // poisons the loop's next first_pipe_instance create with
-    // ERROR_ACCESS_DENIED. UnexpectedEof belongs in the skip set: probe
-    // evidence from the Windows verification host (pinned tokio 1.53.3)
-    // shows the post-disconnect read on the real pipe transport is
-    // reported as read_exact wrapping the underlying 0-byte read into
-    // ErrorKind::UnexpectedEof — mio surfaces the disconnect as EOF, not
-    // BrokenPipe — so the dropped-handle probe takes this skip path and
-    // never reaches the reply write. On the production transport an EOF
-    // can only mean the client disconnected: the CLI's shutdown() is a
-    // flush there, not a half-close, so a live client never delivers one.
-    let client_gone = matches!(
-        &read,
-        Ok(Err(e))
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::UnexpectedEof
-            )
-    );
-    let out = if matches!(read, Ok(Ok(_))) && request == REQUEST {
-        // Exact match — but a longer stream must still fail closed. With no
-        // EOF to terminate the request, probe for one extra byte under a
-        // short bound: anything past REQUEST means junk, so do not dispatch.
-        let mut extra = [0u8; 1];
-        if matches!(
-            tokio::time::timeout(EXTRA_BYTE_PROBE, stream.read_exact(&mut extra)).await,
-            Ok(Ok(_))
-        ) {
-            Outcome::failed(Failure::Unavailable)
-        } else {
+    let mut buf = [0u8; MAX_REQUEST_FRAME];
+    let read = tokio::time::timeout(REQUEST_DEADLINE, stream.read(&mut buf)).await;
+    // A 0-byte read or transport disconnect means the client is GONE (e.g., a
+    // connect-and-drop readiness probe): skip the reply write.
+    let client_gone = match &read {
+        Ok(Ok(0)) => true,
+        Ok(Err(e)) => matches!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    };
+    let out = if let Ok(Ok(n)) = read {
+        if n == REQUEST.len() && &buf[..n] == REQUEST {
             // Panic parity with the Unix responder (ipc.rs `respond`): a
             // panicking handler becomes a typed Engine failure instead of
             // unwinding through serve_blocking's block_on and silently
@@ -245,8 +237,12 @@ where
                 Ok(out) => out,
                 Err(_) => Outcome::failed(Failure::Engine),
             }
+        } else {
+            Outcome::failed(Failure::Unavailable)
         }
     } else {
+        // Timeout or read error (including Windows ERROR_MORE_DATA = 234 on
+        // messages exceeding MAX_REQUEST_FRAME): fail closed without dispatch.
         Outcome::failed(Failure::Unavailable)
     };
     if client_gone {
@@ -267,10 +263,50 @@ where
     out
 }
 
+/// Bounded CLI-side exchange for the Windows named-pipe transport (and duplex
+/// streams in tests). Mirrors the Unix client's 2 s write / 640 s read timeout
+/// and 4096-byte reply cap so a stalled server or impostor can neither hang
+/// the CLI nor balloon its memory.
+#[cfg(any(windows, test))]
+async fn client_exchange_bounded<S>(
+    mut stream: S,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Outcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fail = || Outcome::failed(Failure::Unavailable);
+    let write_ok = tokio::time::timeout(write_timeout, async {
+        stream.write_all(REQUEST).await?;
+        // Flush the request. This is NOT a half-close on the pipe transport
+        // (poll_shutdown is poll_flush there), which is exactly why the server
+        // completes on the fixed request size instead of waiting for an EOF.
+        let _ = stream.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if !matches!(write_ok, Ok(Ok(()))) {
+        return fail();
+    }
+    let mut bytes = Vec::new();
+    let read_ok =
+        tokio::time::timeout(read_timeout, stream.take(4096).read_to_end(&mut bytes)).await;
+    if !matches!(read_ok, Ok(Ok(_))) {
+        return fail();
+    }
+    // Never retry a sent request: a lost response must not cause a second capture.
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| fail())
+}
+
 #[cfg(windows)]
 mod named {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     pub fn pipe_name(root: &Path) -> String {
         // Windows named pipes are global; derive a per-profile name so two
@@ -282,65 +318,203 @@ mod named {
         format!(r"\\.\pipe\clipocr-{:016x}", hasher.finish())
     }
 
-    /// Resident (server) side: run a dedicated thread that creates a fresh
-    /// pipe instance per request, answers exactly one CLI invocation, then
-    /// rebinds. The whole loop (including pipe creation, which needs a Tokio
-    /// reactor) runs inside a single current-thread runtime.
-    pub fn serve_blocking(root: PathBuf, handler: Arc<dyn RequestHandler>) -> Result<(), Failure> {
-        let rt = tokio::runtime::Builder::new_current_thread()
+    /// Create a named-pipe server instance protected by an explicit
+    /// current-user-only SID DACL (`D:P(A;;GA;;;{user_sid})`), matching Unix's
+    /// `0o600` owner-only socket boundary.
+    fn create_owner_pipe(
+        opts: &tokio::net::windows::named_pipe::ServerOptions,
+        name: &str,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+            TOKEN_USER,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: `self.0` is an owned token handle opened by OpenProcessToken.
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        struct LocalFreeGuard(*mut std::ffi::c_void);
+        impl Drop for LocalFreeGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by a Win32 Convert* API requiring LocalFree.
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0)));
+                    }
+                }
+            }
+        }
+
+        fn map_err<E>(_: E) -> std::io::Error {
+            std::io::Error::other("owner-only pipe DACL failed")
+        }
+        let mut token = HANDLE::default();
+        // SAFETY: queries the current process token with TOKEN_QUERY only.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(map_err)?;
+        let _token_guard = HandleGuard(token);
+
+        let mut len = 0u32;
+        // SAFETY: length query with None buffer is documented to populate `len`.
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut len) };
+        if len == 0 {
+            return Err(std::io::Error::other("empty TokenUser length"));
+        }
+        let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+        // SAFETY: `buf` is pointer-aligned and at least `len` bytes long.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                len,
+                &mut len,
+            )
+        }
+        .map_err(map_err)?;
+        // SAFETY: `GetTokenInformation(TokenUser)` populated a valid `TOKEN_USER` at `buf`.
+        let user_sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+
+        let mut sid_pwstr = PWSTR::null();
+        // SAFETY: `user_sid` points into `buf` which stays alive for this call.
+        unsafe { ConvertSidToStringSidW(user_sid, &mut sid_pwstr) }.map_err(map_err)?;
+        let _sid_guard = LocalFreeGuard(sid_pwstr.0.cast());
+        // SAFETY: `sid_pwstr` is a NUL-terminated UTF-16 string from ConvertSidToStringSidW.
+        let sid_str = unsafe { sid_pwstr.to_string() }.map_err(map_err)?;
+
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid_str})\0").encode_utf16().collect();
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is NUL-terminated UTF-16; `psd` is freed by `_sd_guard`.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut psd,
+                None,
+            )
+        }
+        .map_err(map_err)?;
+        let _sd_guard = LocalFreeGuard(psd.0);
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: psd.0,
+            bInheritHandle: false.into(),
+        };
+        // SAFETY: `sa` and `psd` remain valid for the synchronous `CreateNamedPipeW` call.
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+        }
+    }
+
+    /// Resident (server) side: claim the pipe name exclusively once at startup
+    /// (`first_pipe_instance(true)` + `PipeMode::Message` + owner-only SID DACL),
+    /// signal initial bind readiness on `ready`, then on each accepted connection
+    /// create the next listening instance immediately (without `first_pipe_instance`)
+    /// and spawn the bounded responder so concurrent CLI requests connect
+    /// immediately and receive `in_progress`.
+    pub fn serve_blocking_with_ready(
+        root: PathBuf,
+        handler: Arc<dyn RequestHandler>,
+        ready: Option<std::sync::mpsc::SyncSender<Result<(), Failure>>>,
+    ) -> Result<(), Failure> {
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| Failure::Engine)?;
+        {
+            Ok(rt) => rt,
+            Err(_) => {
+                if let Some(tx) = ready {
+                    let _ = tx.send(Err(Failure::Engine));
+                }
+                return Err(Failure::Engine);
+            }
+        };
         rt.block_on(async move {
             let name = pipe_name(&root);
-            loop {
-                // Recreate the single instance, retrying briefly: a create
-                // can transiently fail while the previous instance's
-                // disconnect completion drains past PIPE_RECYCLE_PAUSE under
-                // load. Giving up kills IPC until app restart, so only exit
-                // after PIPE_CREATE_ATTEMPTS tries.
+            // Claim the pipe name exclusively on initial startup only.
+            let mut init_opts = tokio::net::windows::named_pipe::ServerOptions::new();
+            init_opts
+                .first_pipe_instance(true)
+                .pipe_mode(tokio::net::windows::named_pipe::PipeMode::Message);
+            let mut server = {
                 let mut attempt = 1;
-                let server = loop {
-                    match tokio::net::windows::named_pipe::ServerOptions::new()
-                        .first_pipe_instance(true)
-                        .create(&name)
-                    {
+                loop {
+                    match create_owner_pipe(&init_opts, &name) {
                         Ok(s) => break s,
                         Err(_) if attempt < PIPE_CREATE_ATTEMPTS => {
                             attempt += 1;
                             tokio::time::sleep(PIPE_RECYCLE_PAUSE).await;
                         }
-                        Err(_) => return Err(Failure::Unavailable),
+                        Err(_) => {
+                            if let Some(tx) = ready {
+                                let _ = tx.send(Err(Failure::Unavailable));
+                            }
+                            return Err(Failure::Unavailable);
+                        }
+                    }
+                }
+            };
+            if let Some(tx) = ready {
+                let _ = tx.send(Ok(()));
+            }
+            let mut next_opts = tokio::net::windows::named_pipe::ServerOptions::new();
+            next_opts.pipe_mode(tokio::net::windows::named_pipe::PipeMode::Message);
+            let slots = Arc::new(tokio::sync::Semaphore::new(16));
+            loop {
+                let connect_res = server.connect().await;
+                // Create the next listening instance BEFORE handling the
+                // connected client so the pipe always has an active listener
+                // and lingering prior client handles never trigger
+                // FILE_FLAG_FIRST_PIPE_INSTANCE ERROR_ACCESS_DENIED.
+                let next_server = loop {
+                    match create_owner_pipe(&next_opts, &name) {
+                        Ok(s) => break s,
+                        Err(_) => {
+                            tokio::time::sleep(PIPE_RECYCLE_PAUSE).await;
+                        }
                     }
                 };
-                // A created instance is listening but NOT connected: tokio's
-                // AsyncRead for NamedPipeServer polls the IO directly, so a
-                // read can never deliver data until the client handshake is
-                // completed by an explicit connect(). Park here for as long
-                // as a client takes: this unbounded park IS the loop's idle
-                // state. A deadline here would drop and recreate the
-                // instance every period — pure churn, and each recreate
-                // leaves a window where a CLI open finds no listener and
-                // cold-starts a redundant resident.
-                match server.connect().await {
+                let connected = std::mem::replace(&mut server, next_server);
+                match connect_res {
                     Ok(()) => {
-                        // Answer one client, then loop to rebind for the next invocation.
-                        let _ = respond_std(server, handler.clone()).await;
+                        let Ok(permit) = slots.clone().try_acquire_owned() else {
+                            drop(connected);
+                            continue;
+                        };
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = respond_std(connected, handler).await;
+                        });
                     }
-                    // A failed handshake leaves no client to reply to:
-                    // release the instance (dropping the pipe is what lets
-                    // the next create rebind) and take the next iteration —
-                    // same fail-closed discipline as every other branch, and
-                    // never a leaked handle.
-                    Err(_) => drop(server),
+                    Err(_) => drop(connected),
                 }
-                // Drain the reactor between instances: the just-closed
-                // instance's disconnect completion must be delivered before
-                // FILE_FLAG_FIRST_PIPE_INSTANCE allows the name to be claimed
-                // again (ERROR_ACCESS_DENIED otherwise — see PIPE_RECYCLE_PAUSE).
-                tokio::time::sleep(PIPE_RECYCLE_PAUSE).await;
             }
         })
+    }
+
+    #[cfg(test)]
+    pub fn serve_blocking(root: PathBuf, handler: Arc<dyn RequestHandler>) -> Result<(), Failure> {
+        serve_blocking_with_ready(root, handler, None)
     }
     async fn respond_std(
         pipe: tokio::net::windows::named_pipe::NamedPipeServer,
@@ -350,74 +524,109 @@ mod named {
         respond_bounded(pipe, handler).await
     }
 
+    async fn try_open_existing(
+        name: &str,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        let busy_start = std::time::Instant::now();
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
+                Ok(pipe) => return Ok(pipe),
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && busy_start.elapsed() < Duration::from_secs(2) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub(super) async fn connect_or_launch(
+        root: &Path,
+        launch: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        use fs2::FileExt;
+        use std::time::Instant;
+        let name = pipe_name(root);
+        if let Ok(pipe) = try_open_existing(&name).await {
+            return Ok(pipe);
+        }
+        // Serialize cold-start launchers, NOT captures (mirrors Unix launch.lock).
+        let lock_path = root.join("launch.lock");
+        let _lock = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            file.lock_exclusive()?;
+            Ok(file)
+        })
+        .await
+        .map_err(|_| std::io::Error::other("launch lock task failed"))??;
+        if let Ok(pipe) = try_open_existing(&name).await {
+            return Ok(pipe);
+        }
+        launch()?;
+        let start = Instant::now();
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+                Ok(pipe) => return Ok(pipe),
+                Err(_) if start.elapsed() > COLD_START_TIMEOUT => {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Err(_) => tokio::time::sleep(COLD_START_POLL).await,
+            }
+        }
+    }
+
     /// CLI side: connect to the resident (cold-starting it if needed), send the
     /// request, and return the parsed terminal outcome without retrying.
     pub fn client(root: &Path) -> Outcome {
+        use std::os::windows::process::CommandExt;
+        let fail = || Outcome::failed(Failure::Unavailable);
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
             Ok(rt) => rt,
-            Err(_) => return Outcome::failed(Failure::Unavailable),
+            Err(_) => return fail(),
         };
         rt.block_on(async move {
-            let mut attempts = 0;
-            loop {
-                let mut pipe = match tokio::net::windows::named_pipe::ClientOptions::new()
-                    .open(pipe_name(root))
-                {
-                    Ok(c) => c,
-                    Err(_) if attempts == 0 => {
-                        // Cold start: spawn the resident, then retry once.
-                        let exe = match std::env::current_exe() {
-                            Ok(exe) => exe,
-                            Err(_) => return Outcome::failed(Failure::Unavailable),
-                        };
-                        let _ = std::process::Command::new(exe)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                        attempts += 1;
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        continue;
-                    }
-                    Err(_) => return Outcome::failed(Failure::Unavailable),
-                };
-                if pipe.write_all(REQUEST).await.is_err() {
-                    return Outcome::failed(Failure::Unavailable);
-                }
-                // Flush the request. This is NOT a half-close on the pipe
-                // transport (poll_shutdown is poll_flush there), which is
-                // exactly why the server completes on the fixed request
-                // size instead of waiting for an EOF.
-                let _ = pipe.shutdown().await;
-                let mut bytes = Vec::new();
-                // Bound the reply read like the Unix client (take(4096)): a
-                // same-session impostor squatting on the pipe name must not
-                // be able to balloon the CLI's memory with an endless reply.
-                if pipe.take(4096).read_to_end(&mut bytes).await.is_err() {
-                    return Outcome::failed(Failure::Unavailable);
-                }
-                return serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|_| Outcome::failed(Failure::Unavailable));
-            }
+            let Ok(pipe) = connect_or_launch(root, || {
+                std::process::Command::new(std::env::current_exe()?)
+                    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()?;
+                Ok(())
+            })
+            .await
+            else {
+                return fail();
+            };
+            client_exchange_bounded(pipe, CLIENT_WRITE_TIMEOUT, CLIENT_READ_TIMEOUT).await
         })
     }
 }
 
-/// Windows: spawn the named-pipe server on a dedicated thread. Unix uses
-/// `bind`/`serve` (async, tokio-native); the pipe server needs its own thread
-/// because each request blocks its current-thread runtime for the whole
-/// bounded exchange (a read can pend up to the request deadline).
+/// Windows: spawn the named-pipe server on a dedicated thread and wait for its
+/// initial exclusive owner-only bind to succeed (fail-closed parity with Unix
+/// `ipc::bind`).
 #[cfg(windows)]
-pub fn spawn_server(root: PathBuf, handler: Arc<dyn RequestHandler>) {
+pub fn spawn_server(root: PathBuf, handler: Arc<dyn RequestHandler>) -> Result<(), Failure> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("clipocr-ipc".into())
         .spawn(move || {
-            let _ = named::serve_blocking(root, handler);
+            let _ = named::serve_blocking_with_ready(root, handler, Some(ready_tx));
         })
-        .ok();
+        .map_err(|_| Failure::Unavailable)?;
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| Failure::Unavailable)?
 }
 
 /// Windows CLI entry: connect (cold-starting the resident if needed), send the
@@ -533,6 +742,32 @@ mod tests {
         std::fs::write(t.path().join("cli.sock"), b"synthetic").unwrap();
         assert!(bind(t.path()).is_err());
     }
+    #[test]
+    fn transient_accept_errors_are_classified_for_retry() {
+        for code in [
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+        ] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                is_transient_accept_error(&err),
+                "errno {code} should be treated as transient"
+            );
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                !is_transient_accept_error(&err),
+                "errno {code} should be fatal"
+            );
+        }
+    }
 }
 
 /// Contract tests for the bounded responder the Windows named-pipe server
@@ -606,15 +841,13 @@ mod respond_bounded_tests {
     #[test]
     fn read_bounds_pin_the_shared_contract() {
         assert_eq!(REQUEST_DEADLINE, Duration::from_secs(2));
-        assert_eq!(EXTRA_BYTE_PROBE, Duration::from_millis(100));
-        // Pin the instance-recycle pause so its value is referenced on every
-        // cfg(any(windows, test)) build (and any regression of the drain
-        // window is caught in review, not silently tuned).
+        assert_eq!(MAX_REQUEST_FRAME, 64);
+        assert_eq!(CLIENT_WRITE_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(CLIENT_READ_TIMEOUT, Duration::from_secs(640));
+        assert_eq!(COLD_START_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(COLD_START_POLL, Duration::from_millis(50));
         assert_eq!(PIPE_RECYCLE_PAUSE, Duration::from_millis(25));
         assert_eq!(PIPE_CREATE_ATTEMPTS, 4);
-        // The read is exact-size (REQUEST.len()), never an unbounded
-        // read_to_end; the only further byte ever read is the single
-        // probe byte past a matching request.
         assert_eq!(REQUEST.len(), 14);
     }
 
@@ -637,35 +870,22 @@ mod respond_bounded_tests {
     }
 
     #[tokio::test]
-    async fn short_payload_eof_gets_no_reply_and_never_dispatches() {
-        // Corrected contract: UnexpectedEof is a client-gone marker, so a
-        // half-closing duplex client (shutdown = real EOF) that never
-        // completes the fixed-size read gets NO reply — on the production
-        // transport an EOF only ever means the client disconnected (the
-        // CLI's shutdown() is a flush there, not a half-close). The EOF is
-        // detected the moment the short payload ends, so these exchanges
-        // settle with no deadline wait.
-        for short in [
-            b"".as_slice(),
-            b"--quit\n".as_slice(),
-            &REQUEST[..REQUEST.len() - 1],
-        ] {
-            let (bytes, handler) = exchange(short, true, Outcome::new(Status::Copied)).await;
-            assert!(
-                bytes.is_empty(),
-                "payload {short:?} must get zero reply bytes (client gone)"
-            );
-            assert!(!handler.was_called(), "payload {short:?} must not dispatch");
-        }
+    async fn empty_eof_gets_no_reply_and_never_dispatches() {
+        // Connect-and-drop probe (0 bytes before EOF): client_gone skips the
+        // reply write and never dispatches.
+        let (bytes, handler) = exchange(b"", true, Outcome::new(Status::Copied)).await;
+        assert!(
+            bytes.is_empty(),
+            "empty EOF probe must get zero reply bytes (client gone)"
+        );
+        assert!(!handler.was_called(), "empty EOF probe must not dispatch");
     }
 
     #[tokio::test]
-    async fn non_matching_payloads_are_rejected_without_dispatch() {
-        // Payloads that complete the fixed-size read (read_exact fills all
-        // REQUEST.len() bytes before any EOF can arrive) are live clients:
-        // they still receive the Failed rejection reply. Only a read that
-        // dies on a disconnect takes the client-gone skip.
+    async fn short_and_non_matching_payloads_are_rejected_without_dispatch() {
         for bad in [
+            b"--quit\n".as_slice(),
+            &REQUEST[..REQUEST.len() - 1],
             b"--capture-ocr\n--engine=remote".as_slice(),
             b"--capture-ocr-selftest\n".as_slice(),
         ] {
@@ -680,11 +900,11 @@ mod respond_bounded_tests {
     }
 
     #[tokio::test]
-    async fn request_plus_junk_fails_closed_via_the_extra_byte_probe() {
+    async fn request_plus_junk_fails_closed_immediately_in_message_frame() {
         let mut oversize = REQUEST.to_vec();
         oversize.extend_from_slice(b"--engine=remote");
         // Both with and without a half-close: a matching REQUEST prefix
-        // followed by even one more byte must never dispatch.
+        // followed by any trailing bytes must fail closed without dispatching.
         for half_close in [false, true] {
             let (bytes, handler) =
                 exchange(&oversize, half_close, Outcome::new(Status::Copied)).await;
@@ -697,11 +917,11 @@ mod respond_bounded_tests {
     }
 
     #[tokio::test]
-    async fn withheld_partial_request_is_cut_off_by_the_read_deadline() {
+    async fn silent_client_withholding_request_is_cut_off_by_the_read_deadline() {
         let started = Instant::now();
-        // Only part of the request, no half-close: the exact-size read can
-        // never complete, so the deadline must end it.
-        let (bytes, handler) = exchange(&REQUEST[..7], false, Outcome::new(Status::Copied)).await;
+        // Connected client sends nothing and never closes: the read deadline
+        // must end the exchange and reply Failed without dispatching.
+        let (bytes, handler) = exchange(b"", false, Outcome::new(Status::Copied)).await;
         assert_eq!(
             serde_json::from_slice::<Outcome>(&bytes).unwrap().status,
             Status::Failed
@@ -714,20 +934,17 @@ mod respond_bounded_tests {
     }
 
     #[tokio::test]
-    async fn exact_request_without_eof_dispatches_like_the_pipe_transport() {
-        // The Windows named-pipe transport has no half-close: the real CLI
-        // (named::client) writes REQUEST, shutdown()s (a flush, never an
-        // EOF), and waits for the reply. The responder must therefore
-        // complete on the fixed request size alone instead of waiting for
-        // an EOF that never comes on that transport.
+    async fn exact_request_without_eof_dispatches_without_probe_delay() {
+        // Message-mode pipes deliver the exact client write in one read with no
+        // half-close EOF and no 100 ms extra-byte probe delay.
         let expected = Outcome::new(Status::Copied);
         let started = Instant::now();
         let (bytes, handler) = exchange(REQUEST, false, expected.clone()).await;
         assert_eq!(serde_json::from_slice::<Outcome>(&bytes).unwrap(), expected);
         assert!(handler.was_called());
         assert!(
-            started.elapsed() < REQUEST_DEADLINE,
-            "dispatch must not wait out the read deadline for an EOF"
+            started.elapsed() < Duration::from_millis(500),
+            "dispatch must complete immediately without waiting for EOF or probe sleep"
         );
     }
 
@@ -756,6 +973,68 @@ mod respond_bounded_tests {
         assert_eq!(out.status, Status::Failed);
         assert_eq!(out.reason, Some(Failure::Engine));
         assert_eq!(task.await.unwrap(), out);
+    }
+
+    #[tokio::test]
+    async fn client_exchange_bounded_round_trips_with_respond_bounded() {
+        let expected = Outcome::new(Status::Copied);
+        let (client, server) = tokio::io::duplex(64);
+        let handler = CountingHandler::new(expected.clone());
+        let srv = tokio::spawn(respond_bounded(server, handler.clone()));
+        let out = tokio::time::timeout(
+            WATCHDOG,
+            client_exchange_bounded(client, CLIENT_WRITE_TIMEOUT, CLIENT_READ_TIMEOUT),
+        )
+        .await
+        .expect("round-trip settled within watchdog");
+        assert_eq!(out, expected);
+        assert!(handler.was_called());
+        assert_eq!(srv.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn client_exchange_bounded_times_out_on_stalled_server_read() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let server_task = tokio::spawn(async move {
+            let mut req = [0u8; REQUEST.len()];
+            let _ = server.read_exact(&mut req).await;
+            // Hold the stream open without replying past the client read timeout.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            WATCHDOG,
+            client_exchange_bounded(
+                client,
+                Duration::from_millis(200),
+                Duration::from_millis(120),
+            ),
+        )
+        .await
+        .expect("stalled server must be bounded by read timeout");
+        assert_eq!(out, Outcome::failed(Failure::Unavailable));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_exchange_bounded_times_out_on_stalled_write() {
+        // Buffer smaller than REQUEST.len() with a peer that never reads forces
+        // write_all to block until write_timeout fires.
+        let (client, _server) = tokio::io::duplex(4);
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            WATCHDOG,
+            client_exchange_bounded(
+                client,
+                Duration::from_millis(120),
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("stalled write must be bounded by write timeout");
+        assert_eq!(out, Outcome::failed(Failure::Unavailable));
+        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 }
 
@@ -866,5 +1145,152 @@ mod named_pipe_tests {
         };
         assert_eq!(outcome.status, Status::Copied);
         assert!(handler.called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lingering_client_handle_does_not_kill_pipe_server() {
+        let root = tempfile::tempdir().unwrap();
+        let handler = Arc::new(CountingHandler {
+            called: AtomicBool::new(false),
+        });
+        let server_root = root.path().to_owned();
+        let server_handler = handler.clone();
+        std::thread::Builder::new()
+            .name("clipocr-test-pipe-linger".into())
+            .spawn(move || {
+                let _ = named::serve_blocking(server_root, server_handler);
+            })
+            .unwrap();
+        wait_until_listening(root.path());
+        // Hold a client handle open without closing it well past the old ~100 ms
+        // recycle budget; the server must keep serving subsequent CLI requests.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _lingering = rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let mut c = ClientOptions::new()
+                .open(named::pipe_name(root.path()))
+                .unwrap();
+            let _ = c.write_all(&REQUEST[..4]).await;
+            c
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let outcome = named::client(root.path());
+        assert_eq!(outcome.status, Status::Copied);
+        assert!(handler.called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn concurrent_clients_receive_in_progress_during_active_capture() {
+        struct BlockingHandler {
+            active: AtomicBool,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl RequestHandler for BlockingHandler {
+            async fn capture(&self) -> Outcome {
+                if self
+                    .active
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return Outcome::new(Status::InProgress);
+                }
+                self.started.notify_one();
+                self.release.notified().await;
+                self.active.store(false, Ordering::SeqCst);
+                Outcome::new(Status::Copied)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(BlockingHandler {
+            active: AtomicBool::new(false),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let server_root = root.path().to_owned();
+        std::thread::Builder::new()
+            .name("clipocr-test-pipe-concurrent".into())
+            .spawn(move || {
+                let _ = named::serve_blocking(server_root, handler);
+            })
+            .unwrap();
+        wait_until_listening(root.path());
+        let first_root = root.path().to_owned();
+        let first = std::thread::spawn(move || named::client(&first_root));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .unwrap();
+        });
+        let second = named::client(root.path());
+        assert_eq!(second.status, Status::InProgress);
+        assert_eq!(second.exit_code(), 5);
+        release.notify_one();
+        let first_outcome = first.join().unwrap();
+        assert_eq!(first_outcome.status, Status::Copied);
+    }
+
+    #[test]
+    fn simultaneous_cold_windows_clients_launch_one_resident() {
+        use std::sync::atomic::AtomicUsize;
+        let root = tempfile::tempdir().unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(CountingHandler {
+            called: AtomicBool::new(false),
+        });
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let root = root.path().to_owned();
+                let launches = launches.clone();
+                let handler = handler.clone();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        named::connect_or_launch(&root, || {
+                            launches.fetch_add(1, Ordering::SeqCst);
+                            let server_root = root.clone();
+                            let server_handler = handler.clone();
+                            std::thread::spawn(move || {
+                                let _ = named::serve_blocking(server_root, server_handler);
+                            });
+                            Ok(())
+                        })
+                        .await
+                        .unwrap()
+                    })
+                })
+            })
+            .collect();
+        for thread in threads {
+            drop(thread.join().unwrap());
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn spawn_server_reports_initial_bind_and_rejects_duplicate_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let handler = Arc::new(CountingHandler {
+            called: AtomicBool::new(false),
+        });
+        assert!(spawn_server(root.path().to_owned(), handler.clone()).is_ok());
+        // A second initial bind with first_pipe_instance(true) must fail closed.
+        assert_eq!(
+            spawn_server(root.path().to_owned(), handler),
+            Err(Failure::Unavailable)
+        );
     }
 }
