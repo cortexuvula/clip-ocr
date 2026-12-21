@@ -337,7 +337,8 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target universal-apple-darwin
+          includeUpdaterJson: false
+          args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
 
       # Windows x64
       - name: Build and upload (Windows)
@@ -349,7 +350,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target x86_64-pc-windows-msvc
+          includeUpdaterJson: false
+          args: --target x86_64-pc-windows-msvc --config src-tauri/tauri.release.conf.json
 
       # Linux x64
       - name: Build and upload (Linux)
@@ -361,7 +363,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: --target x86_64-unknown-linux-gnu
+          includeUpdaterJson: false
+          args: --target x86_64-unknown-linux-gnu --config src-tauri/tauri.release.conf.json
 
   publish-release:
     name: Publish Release
