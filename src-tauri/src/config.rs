@@ -1,13 +1,20 @@
-use crate::core::EngineId;
+pub use crate::core::EngineId;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub const DEFAULT_HOTKEY: &str = "CmdOrCtrl+Alt+X";
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn default_min_confidence() -> f32 {
+    crate::core::DEFAULT_MIN_CONFIDENCE
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub hotkey: String,
     pub engine: EngineId,
     pub language: String,
+    #[serde(default)]
+    pub secondary_languages: Vec<String>,
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: f32,
     pub collapse_line_breaks: bool,
     pub launch_at_login: bool,
     /// Opt-in automatic update checks (default OFF: no request is ever
@@ -16,13 +23,7 @@ pub struct Config {
     pub update_checks: bool,
 }
 pub fn default_engine() -> EngineId {
-    if cfg!(target_os = "windows") {
-        EngineId::WinRt
-    } else if cfg!(target_os = "linux") {
-        EngineId::Tesseract
-    } else {
-        EngineId::MacVision
-    }
+    EngineId::current_platform()
 }
 pub fn default_language() -> String {
     if cfg!(target_os = "linux") {
@@ -38,6 +39,8 @@ impl Default for Config {
             hotkey: DEFAULT_HOTKEY.into(),
             engine: default_engine(),
             language: default_language(),
+            secondary_languages: Vec::new(),
+            min_confidence: default_min_confidence(),
             collapse_line_breaks: false,
             launch_at_login: false,
             update_checks: false,
@@ -65,11 +68,81 @@ pub fn display_hotkey(s: &str) -> String {
 }
 pub fn validate_hotkey(s: &str) -> Result<(), String> {
     use std::str::FromStr;
-    tauri_plugin_global_shortcut::Shortcut::from_str(resolve_hotkey(s))
-        .map(|_| ())
-        .map_err(|_| "Invalid hotkey; use e.g. CmdOrCtrl+Alt+O".into())
+    let shortcut = tauri_plugin_global_shortcut::Shortcut::from_str(resolve_hotkey(s))
+        .map_err(|_| "Invalid hotkey; use e.g. CmdOrCtrl+Alt+O".to_owned())?;
+    if shortcut.mods.is_empty() {
+        return Err(
+            "Hotkey must include a modifier (Ctrl, Alt, Shift, or Cmd); use e.g. CmdOrCtrl+Alt+O"
+                .into(),
+        );
+    }
+    Ok(())
 }
+#[cfg(any(target_os = "windows", test))]
+fn winrt_default_fallback(language: &str, languages: &[String]) -> bool {
+    // Matches winrt::recognize's TryCreateFromUserProfileLanguages fallback
+    // for default/stale "en-US" configs on non-en-US Windows hosts.
+    language == "en-US" && !languages.is_empty()
+}
+
+fn canonical_language(
+    language: &str,
+    engine: EngineId,
+    languages: &[String],
+    allow_windows_default_fallback: bool,
+) -> Option<String> {
+    if languages.iter().any(|l| l == language) {
+        return Some(language.to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if engine == EngineId::Tesseract {
+        let normalized = crate::engine::normalize_linux_language(language);
+        if languages.iter().any(|l| l == normalized.as_str()) {
+            return Some(normalized);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if allow_windows_default_fallback
+        && engine == EngineId::WinRt
+        && winrt_default_fallback(language, languages)
+    {
+        return languages.first().cloned();
+    }
+    let _ = (engine, allow_windows_default_fallback);
+    None
+}
+
+fn is_supported_language(language: &str, engine: EngineId, languages: &[String]) -> bool {
+    canonical_language(language, engine, languages, true).is_some()
+}
+
 impl Config {
+    /// Canonicalize `self.language` (and `self.secondary_languages`) in-memory to
+    /// installed entries in `languages` so Settings always displays a valid option
+    /// (e.g., Linux BCP-47/short tag -> installed stem, Windows `"en-US"` fallback
+    /// -> first installed pack). Returns `true` if any field changed.
+    pub fn resolve_language(&mut self, languages: &[String]) -> bool {
+        let mut changed = false;
+        if let Some(canonical) = canonical_language(&self.language, self.engine, languages, true) {
+            if canonical != self.language {
+                self.language = canonical;
+                changed = true;
+            }
+        }
+        let mut resolved_secondary = Vec::with_capacity(self.secondary_languages.len());
+        for raw in &self.secondary_languages {
+            let entry = canonical_language(raw, self.engine, languages, false)
+                .unwrap_or_else(|| raw.clone());
+            if entry != self.language && !resolved_secondary.contains(&entry) {
+                resolved_secondary.push(entry);
+            }
+        }
+        if resolved_secondary != self.secondary_languages {
+            self.secondary_languages = resolved_secondary;
+            changed = true;
+        }
+        changed
+    }
     pub fn validate(&self, languages: &[String]) -> Result<(), String> {
         validate_hotkey(&self.hotkey)?;
         let shipped = match self.engine {
@@ -80,8 +153,18 @@ impl Config {
         if !shipped {
             return Err("Engine is not shipped on this platform".into());
         }
-        if !languages.contains(&self.language) {
+        if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
+            return Err("Minimum confidence must be between 0.0 and 1.0".into());
+        }
+        if !is_supported_language(&self.language, self.engine, languages) {
             return Err("Language is not supported by this platform's OCR engine".into());
+        }
+        for lang in &self.secondary_languages {
+            if canonical_language(lang, self.engine, languages, false).is_none() {
+                return Err(
+                    "Secondary language is not supported by this platform's OCR engine".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -127,7 +210,13 @@ impl Config {
         file.write_all(text.as_bytes())
             .and_then(|_| file.sync_all())
             .map_err(|_| "Cannot write settings")?;
+        // Close handle before atomic rename (safer on Windows AV/network FS).
+        drop(file);
         std::fs::rename(&path, root.join("config.toml")).map_err(|_| "Cannot replace settings")?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(root) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
@@ -142,6 +231,13 @@ mod tests {
         assert_eq!(resolve_hotkey(" "), DEFAULT_HOTKEY);
         assert_eq!(resolve_hotkey(" Ctrl+Shift+O "), "Ctrl+Shift+O");
         assert!(validate_hotkey("not a shortcut").is_err());
+        // Reject bare unmodified keys that would hijack normal typing globally.
+        for bare in ["X", "A", "Space", "F1"] {
+            assert!(
+                validate_hotkey(bare).is_err(),
+                "bare key {bare:?} must fail"
+            );
+        }
     }
     #[test]
     fn hotkey_displays_platform_form() {
@@ -206,5 +302,104 @@ mod tests {
         assert!(toml::from_str::<Config>("engine = 'cloud'").is_err());
         assert!(toml::from_str::<Config>("provider = 'remote'").is_err());
         assert!(c.validate(&[]).is_err());
+    }
+
+    #[test]
+    fn winrt_default_fallback_allows_default_en_us_only_when_languages_exist() {
+        let installed = vec!["de-DE".to_owned()];
+        assert!(winrt_default_fallback("en-US", &installed));
+        assert!(!winrt_default_fallback("en-US", &[]));
+        assert!(!winrt_default_fallback("fr-FR", &installed));
+        assert!(!winrt_default_fallback("xx-YY", &installed));
+    }
+
+    #[test]
+    fn secondary_languages_and_min_confidence_validate_and_resolve() {
+        let installed = vec![default_language(), "fr-FR".to_owned(), "de-DE".to_owned()];
+        let mut c = Config {
+            secondary_languages: vec![
+                default_language(),
+                "fr-FR".to_owned(),
+                "fr-FR".to_owned(),
+                "de-DE".to_owned(),
+            ],
+            min_confidence: 0.25,
+            ..Config::default()
+        };
+        assert!(c.validate(&installed).is_ok());
+        assert!(c.resolve_language(&installed));
+        assert_eq!(
+            c.secondary_languages,
+            vec!["fr-FR".to_owned(), "de-DE".to_owned()]
+        );
+        assert!(!c.resolve_language(&installed));
+
+        for bad_conf in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+            let bad = Config {
+                min_confidence: bad_conf,
+                ..c.clone()
+            };
+            assert!(bad.validate(&installed).is_err());
+        }
+        let bad_secondary = Config {
+            secondary_languages: vec!["xx-INVALID".to_owned()],
+            ..c
+        };
+        assert!(bad_secondary.validate(&installed).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_config_validates_on_non_en_us_hosts_but_rejects_invalid_or_empty() {
+        let installed = vec!["de-DE".to_owned()];
+        let mut default_cfg = Config::default();
+        assert!(default_cfg.validate(&installed).is_ok());
+        assert!(default_cfg.resolve_language(&installed));
+        assert_eq!(default_cfg.language, "de-DE");
+        assert!(Config::default().validate(&[]).is_err());
+        let invalid = Config {
+            language: "fr-FR".into(),
+            ..Config::default()
+        };
+        assert!(invalid.validate(&installed).is_err());
+        let installed_lang = Config {
+            language: "de-DE".into(),
+            ..Config::default()
+        };
+        assert!(installed_lang.validate(&installed).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_validate_accepts_normalized_and_exact_custom_tags_and_rejects_missing() {
+        let installed = vec![
+            "eng".to_owned(),
+            "deu".to_owned(),
+            "MyModel".to_owned(),
+            "en-custom".to_owned(),
+        ];
+        for ok in ["eng", "en-US", "de", "de-DE", "MyModel", "en-custom"] {
+            let c = Config {
+                language: ok.into(),
+                ..Config::default()
+            };
+            assert!(c.validate(&installed).is_ok(), "expected {ok:?} to pass");
+        }
+        let mut migrated = Config {
+            language: "de-DE".into(),
+            secondary_languages: vec!["en-US".into(), "de".into()],
+            ..Config::default()
+        };
+        assert!(migrated.resolve_language(&installed));
+        assert_eq!(migrated.language, "deu");
+        assert_eq!(migrated.secondary_languages, vec!["eng".to_owned()]);
+        for bad in ["fra", "fr-CA", "xx-YY"] {
+            let c = Config {
+                language: bad.into(),
+                ..Config::default()
+            };
+            assert!(c.validate(&installed).is_err(), "expected {bad:?} to fail");
+        }
+        assert!(Config::default().validate(&[]).is_err());
     }
 }

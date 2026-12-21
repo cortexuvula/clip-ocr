@@ -23,6 +23,7 @@
 //! window — Windows blocks lower-integrity processes from drawing over
 //! higher ones. Documented, not defeated.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -31,10 +32,12 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, InvalidateRect,
-    MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, ExtTextOutW,
+    GdiFlush, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    ETO_CLIPPED, FF_SWISS, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HMONITOR, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -44,15 +47,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_CROSS, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_CROSS, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
+    WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::capture::OVERLAY_SELECT_TIMEOUT;
-use crate::core::Failure;
+use crate::core::{CaptureError, Failure};
 use crate::geometry::{constrained_drag, monitor_local_crop, CaptureRect};
 
 /// Dimming alpha for the overlay background (~47% black).
@@ -61,15 +66,64 @@ const DIM_ALPHA: u8 = 120;
 const ACCENT: [u8; 4] = [0x41, 0xFF, 0x00, 0xFF]; // B, G, R, A
 /// Readout background (near-black), BGRA.
 const READOUT_BG: [u8; 4] = [0x28, 0x28, 0x28, 0xFF];
-/// Readout box geometry (physical px).
-const READOUT_H: i32 = 24;
+
+/// Result of a completed region selection on a specific monitor, already
+/// mapped to monitor-local physical pixels under `PER_MONITOR_AWARE_V2`.
+pub struct SelectedMonitorRegion {
+    pub monitor: HMONITOR,
+    pub local: CaptureRect,
+    pub excluded_from_capture: bool,
+}
+
+/// Convert a BGRA pixel (`[B, G, R, A]`) to a Win32 `COLORREF` (`0x00BBGGRR`).
+fn bgra_to_colorref(bgra: [u8; 4]) -> COLORREF {
+    COLORREF((u32::from(bgra[0]) << 16) | (u32::from(bgra[1]) << 8) | u32::from(bgra[2]))
+}
 
 /// Selection border thickness in physical pixels: 1 per 100% scale, rounded.
 fn border_px(scale: f64) -> i32 {
     (scale.round() as i32).max(1)
 }
 
-/// One monitor's overlay inputs: physical rect, DPI scale, HMONITOR.
+/// Inclusive-exclusive pixel rectangle inside a monitor DIB, used for dirty
+/// region tracking and incremental dim restoration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PixelRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl PixelRect {
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    fn to_win32_rect(self) -> RECT {
+        RECT {
+            left: self.x0 as i32,
+            top: self.y0 as i32,
+            right: self.x1 as i32,
+            bottom: self.y1 as i32,
+        }
+    }
+}
+
+fn union_opt(a: Option<PixelRect>, b: Option<PixelRect>) -> Option<PixelRect> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.union(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// One monitor's overlay inputs: HMONITOR identity, physical rect, and DPI scale.
 #[derive(Clone, Copy)]
 struct MonEntry {
     hmon: HMONITOR,
@@ -77,20 +131,46 @@ struct MonEntry {
     scale: f64,
 }
 
-/// Per-window render scratch: a DIB sized to the monitor, reused for every
-/// layered update during the drag.
+/// RAII guard for a screen DC acquired via `GetDC(None)`. Ensures `ReleaseDC`
+/// runs on every exit path, including mid-loop `CreateWindowExW` failures.
+struct ScreenDcGuard(HDC);
+
+impl ScreenDcGuard {
+    fn acquire() -> Self {
+        // SAFETY: screen DC for DIB creation.
+        Self(unsafe { GetDC(None) })
+    }
+}
+
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: paired with GetDC(None) in acquire().
+            let _ = unsafe { ReleaseDC(None, self.0) };
+        }
+    }
+}
+
+/// Per-window render scratch: a DIB sized to the monitor plus a DPI-scaled
+/// readout font, reused for every layered update during the drag.
 struct Scratch {
     mem_dc: HDC,
     dib: HBITMAP,
     old: HGDIOBJ,
+    font: Option<HFONT>,
+    old_font: Option<HGDIOBJ>,
     base: *mut u8,
     w: i32,
     h: i32,
+    initialized: bool,
+    last_sel: Option<(i32, i32, i32, i32)>,
+    prev_sel_rect: Option<PixelRect>,
+    prev_readout_rect: Option<PixelRect>,
 }
 
 impl Scratch {
     /// SAFETY: `mon_dc` must be a valid screen DC; dimensions > 0.
-    unsafe fn new(mon_dc: HDC, w: i32, h: i32) -> Option<Self> {
+    unsafe fn new(mon_dc: HDC, w: i32, h: i32, scale: f64) -> Option<Self> {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -120,13 +200,47 @@ impl Scratch {
         }
         // SAFETY: freshly created DC; selecting our DIB is safe.
         let old = unsafe { SelectObject(mem_dc, dib.into()) };
+        let font_height = -((14.0 * scale).round() as i32).max(12);
+        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        // SAFETY: null-terminated face name; falls back to stock font if invalid.
+        let created_font = unsafe {
+            CreateFontW(
+                font_height,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                u32::from(DEFAULT_PITCH.0) | u32::from(FF_SWISS.0),
+                PCWSTR(face.as_ptr()),
+            )
+        };
+        let (font, old_font) = if !created_font.is_invalid() {
+            // SAFETY: our DC; selecting our font returns the previous font handle.
+            let prev = unsafe { SelectObject(mem_dc, created_font.into()) };
+            (Some(created_font), Some(prev))
+        } else {
+            (None, None)
+        };
         Some(Scratch {
             mem_dc,
             dib,
             old,
+            font,
+            old_font,
             base: base as *mut u8,
             w,
             h,
+            initialized: false,
+            last_sel: None,
+            prev_sel_rect: None,
+            prev_readout_rect: None,
         })
     }
 
@@ -147,9 +261,15 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         // SAFETY: Win32 handle cleanup; each handle owned exclusively here.
         unsafe {
+            if let Some(old_font) = self.old_font {
+                let _ = SelectObject(self.mem_dc, old_font);
+            }
             let _ = SelectObject(self.mem_dc, self.old); // unselect DIB first
             let _ = DeleteDC(self.mem_dc);
             let _ = DeleteObject(self.dib.into());
+            if let Some(font) = self.font {
+                let _ = DeleteObject(font.into());
+            }
         }
     }
 }
@@ -169,14 +289,14 @@ struct Shared {
     drag: Option<(usize, (f64, f64))>,
     /// Current logical drag point, monitor-relative.
     cur: (f64, f64),
+    /// Monitor needing a coalesced redraw after draining pending `WM_MOUSEMOVE`.
+    dirty_monitor: Option<usize>,
     done: Option<Outcome>,
 }
 
 impl Shared {
     fn monitor_index_of_hwnd(&self, hwnd: HWND) -> Option<usize> {
-        // SAFETY: read-only monitor query.
-        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        self.monitors.iter().position(|m| m.hmon == hmon)
+        self.hwnds.iter().position(|&h| h == hwnd)
     }
 }
 
@@ -193,10 +313,13 @@ fn mouse_lparam(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-/// SAFETY: `Shared` is only touched between `select_region_inner`'s setup
-/// and teardown, on the same thread that runs the message pump below, so
-/// the raw pointer is never shared across threads and is cleared before
-/// `Shared` is dropped.
+/// SAFETY: `RefCell<Shared>` is only touched between `select_region_inner`'s
+/// setup and teardown on the same thread that runs the message pump below, so
+/// the raw pointer is never shared across threads and `GWLP_USERDATA` is
+/// cleared on every HWND before `DestroyWindow` and before `Shared` is
+/// dropped. Every `RefCell` borrow is dropped BEFORE calling any Win32 API
+/// that can synchronously reenter this wndproc (`SetCapture`,
+/// `ReleaseCapture`, `UpdateLayeredWindow`, `DefWindowProcW`, etc.).
 unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -204,14 +327,10 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     // SAFETY: USERDATA is set/cleared on this thread only (see above).
-    let shared_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Shared;
-    let shared = if shared_ptr.is_null() {
-        None
-    } else {
-        // SAFETY: pointer valid for the duration of the pump.
-        Some(unsafe { &mut *shared_ptr })
-    };
-    let Some(shared) = shared else {
+    let shared_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Shared>;
+    // SAFETY: non-null pointer points to the stack-pinned `RefCell<Shared>`
+    // in `select_region_inner` for the duration of the pump.
+    let Some(shared_cell) = (unsafe { shared_ptr.as_ref() }) else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
@@ -224,47 +343,108 @@ unsafe extern "system" fn overlay_wndproc(
             LRESULT(1)
         }
         WM_LBUTTONDOWN => {
-            let Some(idx) = shared.monitor_index_of_hwnd(hwnd) else {
-                return LRESULT(0);
+            let idx = {
+                let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let Some(idx) = shared.monitor_index_of_hwnd(hwnd) else {
+                    return LRESULT(0);
+                };
+                let scale = shared.monitors[idx].scale;
+                let (px, py) = mouse_lparam(lparam);
+                let pt = (f64::from(px) / scale, f64::from(py) / scale);
+                shared.drag = Some((idx, pt));
+                shared.cur = pt;
+                shared.dirty_monitor = None;
+                idx
             };
-            let scale = shared.monitors[idx].scale;
-            let (px, py) = mouse_lparam(lparam);
-            shared.drag = Some((idx, (f64::from(px) / scale, f64::from(py) / scale)));
-            shared.cur = (f64::from(px) / scale, f64::from(py) / scale);
-            // SAFETY: this window belongs to our thread.
+            // SAFETY: this window belongs to our thread; borrow dropped above
+            // in case SetCapture synchronously sends WM_CAPTURECHANGED.
             unsafe { SetCapture(hwnd) };
-            redraw(shared, idx);
+            redraw(shared_cell, idx);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if let Some((idx, _)) = shared.drag {
-                let scale = shared.monitors[idx].scale;
-                let (px, py) = mouse_lparam(lparam);
-                shared.cur = (f64::from(px) / scale, f64::from(py) / scale);
-                redraw(shared, idx);
+            if let Ok(mut shared) = shared_cell.try_borrow_mut() {
+                if let Some((idx, _)) = shared.drag {
+                    if shared.hwnds.get(idx).copied() == Some(hwnd) {
+                        let scale = shared.monitors[idx].scale;
+                        let (px, py) = mouse_lparam(lparam);
+                        shared.cur = (f64::from(px) / scale, f64::from(py) / scale);
+                        // Coalesce rapid mouse moves: the pump redraws once
+                        // after draining the current PeekMessageW batch.
+                        shared.dirty_monitor = Some(idx);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture was stolen externally mid-drag (e.g. Alt+Tab, UAC,
+            // toast): abort the active drag and restore the plain dim layer so
+            // subsequent cursor moves on other monitors cannot corrupt it.
+            let redraw_idx = {
+                let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                match shared.drag {
+                    Some((idx, _)) if shared.hwnds.get(idx).copied() == Some(hwnd) => {
+                        shared.drag = None;
+                        shared.dirty_monitor = None;
+                        Some(idx)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(idx) = redraw_idx {
+                redraw(shared_cell, idx);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some((idx, start)) = shared.drag.take() {
-                // SAFETY: paired with the SetCapture on button-down.
+            let had_drag = {
+                let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                if let Some((idx, start)) = shared.drag.take() {
+                    let mon = shared.monitors[idx];
+                    if shared.hwnds.get(idx).copied() == Some(hwnd) {
+                        let (px, py) = mouse_lparam(lparam);
+                        shared.cur = (f64::from(px) / mon.scale, f64::from(py) / mon.scale);
+                    }
+                    shared.done = Some(
+                        match constrained_drag(mon.rect, mon.scale, start, shared.cur) {
+                            Some(rect) => Outcome::Selected(rect),
+                            // Zero-size or fully-outside drag = plain click: cancel.
+                            None => Outcome::Cancelled,
+                        },
+                    );
+                    true
+                } else {
+                    shared.done = Some(Outcome::Cancelled);
+                    false
+                }
+            };
+            if had_drag {
+                // SAFETY: paired with SetCapture on button-down; borrow
+                // dropped above because ReleaseCapture synchronously sends
+                // WM_CAPTURECHANGED back to this wndproc.
                 let _ = unsafe { ReleaseCapture() };
-                let mon = &shared.monitors[idx];
-                shared.done = Some(
-                    match constrained_drag(mon.rect, mon.scale, start, shared.cur) {
-                        Some(rect) => Outcome::Selected(rect),
-                        // Zero-size or fully-outside drag = plain click: cancel.
-                        None => Outcome::Cancelled,
-                    },
-                );
-            } else {
-                shared.done = Some(Outcome::Cancelled);
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            shared.drag = None;
-            shared.done = Some(Outcome::Cancelled);
+            let had_drag = {
+                let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let had = shared.drag.take().is_some();
+                shared.done = Some(Outcome::Cancelled);
+                had
+            };
+            if had_drag {
+                let _ = unsafe { ReleaseCapture() };
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -273,8 +453,17 @@ unsafe extern "system" fn overlay_wndproc(
             // is the always-available cancel.
             if wparam.0 as u16 == 0x1B {
                 /* VK_ESCAPE */
-                shared.drag = None;
-                shared.done = Some(Outcome::Cancelled);
+                let had_drag = {
+                    let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    let had = shared.drag.take().is_some();
+                    shared.done = Some(Outcome::Cancelled);
+                    had
+                };
+                if had_drag {
+                    let _ = unsafe { ReleaseCapture() };
+                }
             }
             LRESULT(0)
         }
@@ -282,144 +471,292 @@ unsafe extern "system" fn overlay_wndproc(
     }
 }
 
-/// Redraw `idx`'s overlay from the drag state and push it to the screen.
-fn redraw(shared: &mut Shared, idx: usize) {
-    let Some(Some(scratch)) = shared.scratch.get_mut(idx) else {
-        return;
+/// Redraw `idx`'s overlay from the drag state and push changed pixels to the screen.
+fn redraw(shared_cell: &RefCell<Shared>, idx: usize) {
+    let target = {
+        let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(&mon) = shared.monitors.get(idx) else {
+            return;
+        };
+        let Some(&hwnd) = shared.hwnds.get(idx) else {
+            return;
+        };
+        let sel: Option<(i32, i32, i32, i32)> = match shared.drag {
+            Some((di, start)) if di == idx => {
+                constrained_drag(mon.rect, mon.scale, start, shared.cur).map(|r| {
+                    (
+                        r.x - mon.rect.x,
+                        r.y - mon.rect.y,
+                        r.width as i32,
+                        r.height as i32,
+                    )
+                })
+            }
+            // No drag (initial dim frame) or drag on another monitor.
+            _ => None,
+        };
+        let Some(Some(scratch)) = shared.scratch.get_mut(idx) else {
+            return;
+        };
+        let Some(dirty_rect) = draw_layer(scratch, mon.scale, sel) else {
+            return; // clamped selection unchanged: skip DWM upload
+        };
+        (hwnd, mon.rect, scratch.mem_dc, dirty_rect)
+    }; // Drop RefMut before calling UpdateLayeredWindow / Indirect.
+    let (hwnd, rect, mem_dc, dirty_rect) = target;
+    let dst_pt = POINT {
+        x: rect.x,
+        y: rect.y,
     };
-    let mon = &shared.monitors[idx];
-    let scale = mon.scale;
-    let sel: Option<(i32, i32, i32, i32)> = match shared.drag {
-        Some((di, start)) if di == idx => constrained_drag(mon.rect, mon.scale, start, shared.cur)
-            .map(|r| {
-                (
-                    r.x - mon.rect.x,
-                    r.y - mon.rect.y,
-                    r.width as i32,
-                    r.height as i32,
-                )
-            }),
-        // No drag (initial dim frame) or drag on another monitor.
-        _ => None,
+    let wnd_size = SIZE {
+        cx: rect.width as i32,
+        cy: rect.height as i32,
     };
-    draw_layer(scratch, scale, sel);
-    let hwnd = shared.hwnds[idx];
-    // SAFETY: window + DC owned by this thread; ULW_ALPHA pushes per-pixel
-    // alpha from the DIB (position/size fixed at creation).
+    let src_pt = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    if let Some(dirty) = dirty_rect {
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: &dst_pt,
+            psize: &wnd_size,
+            hdcSrc: mem_dc,
+            pptSrc: &src_pt,
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &dirty,
+        };
+        // SAFETY: window + DC owned by this thread and live until teardown;
+        // all pointers in `info` remain valid for the duration of the call.
+        if unsafe { UpdateLayeredWindowIndirect(hwnd, &info) }.as_bool() {
+            return;
+        }
+    }
+    // Full initial paint (or fallback if UpdateLayeredWindowIndirect failed).
+    // SAFETY: window + DC owned by this thread and live until teardown;
+    // ULW_ALPHA pushes per-pixel alpha from the DIB (position/size fixed at
+    // creation).
     let _ = unsafe {
         UpdateLayeredWindow(
             hwnd,
             None,
-            Some(&POINT {
-                x: mon.rect.x,
-                y: mon.rect.y,
-            }),
-            Some(&SIZE {
-                cx: mon.rect.width as i32,
-                cy: mon.rect.height as i32,
-            }),
-            Some(scratch.mem_dc),
-            Some(&POINT { x: 0, y: 0 }),
+            Some(&dst_pt),
+            Some(&wnd_size),
+            Some(mem_dc),
+            Some(&src_pt),
             COLORREF(0),
-            Some(&BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            }),
+            Some(&blend),
             ULW_ALPHA,
         )
     };
 }
 
-/// Paint the DIB: dim everything, punch a transparent hole for the
-/// selection, accent border, and a live `W × H` readout box.
-fn draw_layer(scratch: &mut Scratch, scale: f64, sel: Option<(i32, i32, i32, i32)>) {
-    // Copy the DC + dims BEFORE the mutable pixel borrow below (HDC and
-    // i32 are Copy); the GDI text pass then needs no re-borrow.
+fn fill_rect(px: &mut [[u8; 4]], stride: usize, r: PixelRect, color: [u8; 4]) {
+    for y in r.y0..r.y1 {
+        let row = &mut px[y * stride..(y + 1) * stride];
+        row[r.x0..r.x1].fill(color);
+    }
+}
+
+/// Paint the DIB incrementally: dim on first paint, restore only the previous
+/// selection + readout rects on updates, then punch the transparent hole,
+/// accent border, and DPI-scaled clipped `W × H` readout box.
+///
+/// Returns `None` when the clamped selection is unchanged (caller can skip
+/// DWM upload), `Some(None)` on the initial full-surface paint, or
+/// `Some(Some(dirty_rect))` for an incremental `UpdateLayeredWindowIndirect`.
+fn draw_layer(
+    scratch: &mut Scratch,
+    scale: f64,
+    sel: Option<(i32, i32, i32, i32)>,
+) -> Option<Option<RECT>> {
     let dc = scratch.mem_dc;
     let mon_w = scratch.w;
     let mon_h = scratch.h;
     let w = scratch.w as usize;
-    let h = scratch.h as usize;
-    let px = scratch.pixels();
-    // ~47% black dim everywhere first (single fill pass).
-    px.fill([0, 0, 0, DIM_ALPHA]);
-    let Some((sx, sy, sw, sh)) = sel else {
-        return;
-    };
-    if sw <= 0 || sh <= 0 {
-        return; // degenerate: dim only
+
+    let full_paint = !scratch.initialized;
+    if !full_paint && scratch.last_sel == sel {
+        return None;
     }
-    let (x0, x1) = (sx.max(0) as usize, (sx + sw).min(w as i32).max(0) as usize);
-    let (y0, y1) = (sy.max(0) as usize, (sy + sh).min(h as i32).max(0) as usize);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    // Transparent hole (selection interior).
-    for y in y0..y1 {
-        let row = &mut px[y * w..(y + 1) * w];
-        row[x0..x1].fill([0, 0, 0, 0]);
-    }
-    // Opaque accent border strips around the hole.
-    let b = border_px(scale) as usize;
-    let strips: [(usize, usize, usize, usize); 4] = [
-        (x0, y0, x1, (y0 + b).min(h)),      // top
-        (x0, y1.saturating_sub(b), x1, y1), // bottom
-        (x0, y0, (x0 + b).min(w), y1),      // left
-        (x1.saturating_sub(b), y0, x1, y1), // right
-    ];
-    for (rx0, ry0, rx1, ry1) in strips {
-        for y in ry0..ry1 {
-            for x in rx0..rx1 {
-                px[y * w + x] = ACCENT;
+
+    let prev_sel_rect = scratch.prev_sel_rect.take();
+    let prev_readout_rect = scratch.prev_readout_rect.take();
+    let mut dirty = union_opt(prev_sel_rect, prev_readout_rect);
+    scratch.initialized = true;
+    scratch.last_sel = sel;
+
+    // Pre-measure readout label via GDI BEFORE taking any `&mut` pixel borrow
+    // so no Rust slice borrow is ever live across a GDI call.
+    let valid_sel = sel.and_then(|(sx, sy, sw, sh)| {
+        if sw <= 0 || sh <= 0 {
+            return None;
+        }
+        let x0 = sx.max(0) as usize;
+        let x1 = (sx + sw).min(mon_w).max(0) as usize;
+        let y0 = sy.max(0) as usize;
+        let y1 = (sy + sh).min(mon_h).max(0) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let label = format!("{sw} × {sh}");
+        let wide_chars: Vec<u16> = label.encode_utf16().collect();
+        let mut text_size = SIZE::default();
+        // SAFETY: our scratch DC with DPI-scaled font already selected.
+        let measured = unsafe { GetTextExtentPoint32W(dc, &wide_chars, &mut text_size) }.as_bool();
+        let pad_x = (8.0 * scale).round().max(6.0) as i32;
+        let pad_y = (4.0 * scale).round().max(3.0) as i32;
+        let margin = (4.0 * scale).round().max(4.0) as i32;
+        let offset = (8.0 * scale).round().max(6.0) as i32;
+        let text_w = if measured && text_size.cx > 0 {
+            text_size.cx
+        } else {
+            estimate_text_w(&label, scale)
+        };
+        let text_h = if measured && text_size.cy > 0 {
+            text_size.cy
+        } else {
+            (16.0 * scale).round().max(12.0) as i32
+        };
+        let box_w = text_w + pad_x * 2;
+        let box_h = text_h + pad_y * 2;
+        let bx = (sx + sw + offset).min(mon_w - box_w - margin).max(margin);
+        let by = (sy + sh + offset).min(mon_h - box_h - margin).max(margin);
+        let bx0 = bx.max(0) as usize;
+        let bx1 = (bx + box_w).min(mon_w).max(0) as usize;
+        let by0 = by.max(0) as usize;
+        let by1 = (by + box_h).min(mon_h).max(0) as usize;
+        let readout_rect = (bx1 > bx0 && by1 > by0).then_some(PixelRect {
+            x0: bx0,
+            y0: by0,
+            x1: bx1,
+            y1: by1,
+        });
+        Some((
+            PixelRect { x0, y0, x1, y1 },
+            readout_rect,
+            wide_chars,
+            pad_x,
+            pad_y,
+        ))
+    });
+
+    let text_draw = {
+        let px = scratch.pixels();
+        if full_paint {
+            // Initial dim fill across the whole monitor DIB.
+            px.fill([0, 0, 0, DIM_ALPHA]);
+        } else {
+            // Incremental update: restore only previously modified regions.
+            if let Some(r) = prev_sel_rect {
+                fill_rect(px, w, r, [0, 0, 0, DIM_ALPHA]);
+            }
+            if let Some(r) = prev_readout_rect {
+                fill_rect(px, w, r, [0, 0, 0, DIM_ALPHA]);
+            }
+        }
+
+        if let Some((sel_rect, readout_rect, wide_chars, pad_x, pad_y)) = valid_sel {
+            // Transparent hole (selection interior).
+            fill_rect(px, w, sel_rect, [0, 0, 0, 0]);
+            // Opaque accent border strips strictly clamped inside `sel_rect`
+            // so restoring `prev_sel_rect` always erases 100% of border pixels.
+            let b = border_px(scale) as usize;
+            let strips = [
+                PixelRect {
+                    x0: sel_rect.x0,
+                    y0: sel_rect.y0,
+                    x1: sel_rect.x1,
+                    y1: (sel_rect.y0 + b).min(sel_rect.y1),
+                },
+                PixelRect {
+                    x0: sel_rect.x0,
+                    y0: sel_rect.y1.saturating_sub(b).max(sel_rect.y0),
+                    x1: sel_rect.x1,
+                    y1: sel_rect.y1,
+                },
+                PixelRect {
+                    x0: sel_rect.x0,
+                    y0: sel_rect.y0,
+                    x1: (sel_rect.x0 + b).min(sel_rect.x1),
+                    y1: sel_rect.y1,
+                },
+                PixelRect {
+                    x0: sel_rect.x1.saturating_sub(b).max(sel_rect.x0),
+                    y0: sel_rect.y0,
+                    x1: sel_rect.x1,
+                    y1: sel_rect.y1,
+                },
+            ];
+            for strip in strips {
+                if strip.x1 > strip.x0 && strip.y1 > strip.y0 {
+                    fill_rect(px, w, strip, ACCENT);
+                }
+            }
+            if let Some(rr) = readout_rect {
+                fill_rect(px, w, rr, READOUT_BG);
+            }
+            Some((sel_rect, readout_rect, wide_chars, pad_x, pad_y))
+        } else {
+            None
+        }
+    }; // End `&mut` pixel borrow BEFORE GDI writes to the DIB via `dc`.
+
+    if let Some((sel_rect, readout_rect, mut wide, pad_x, pad_y)) = text_draw {
+        scratch.prev_sel_rect = Some(sel_rect);
+        scratch.prev_readout_rect = readout_rect;
+        dirty = union_opt(dirty, Some(sel_rect));
+        dirty = union_opt(dirty, readout_rect);
+
+        if let Some(rr) = readout_rect {
+            let char_count = wide.len() as u32;
+            wide.push(0); // NUL-terminate for PCWSTR
+            let clip = rr.to_win32_rect();
+            // SAFETY: DC is our scratch DC with our DIB & font selected, no
+            // Rust slice borrow of DIB pixels is live, and ETO_CLIPPED bounds
+            // every glyph strictly inside `rr`.
+            unsafe {
+                let _ = SetBkMode(dc, TRANSPARENT);
+                let _ = SetTextColor(dc, bgra_to_colorref(ACCENT));
+                let _ = ExtTextOutW(
+                    dc,
+                    rr.x0 as i32 + pad_x,
+                    rr.y0 as i32 + pad_y,
+                    ETO_CLIPPED,
+                    Some(&clip),
+                    PCWSTR(wide.as_ptr()),
+                    char_count,
+                    None,
+                );
+                let _ = GdiFlush();
+            }
+            let px = scratch.pixels();
+            for y in rr.y0..rr.y1 {
+                for x in rr.x0..rr.x1 {
+                    px[y * w + x][3] = 255;
+                }
             }
         }
     }
-    // Live `W × H` readout box near the selection corner, kept on-monitor.
-    let label = format!("{sw} × {sh}");
-    let box_w = estimate_text_w(&label) + 16;
-    let bx = (sx + sw + 8).min(mon_w - box_w - 4).max(4);
-    let by = (sy + sh + 8).min(mon_h - READOUT_H - 4).max(4);
-    let (bx0, bx1) = (
-        bx.max(0) as usize,
-        (bx + box_w).min(w as i32).max(0) as usize,
-    );
-    let (by0, by1) = (
-        by.max(0) as usize,
-        (by + READOUT_H).min(h as i32).max(0) as usize,
-    );
-    if bx1 <= bx0 || by1 <= by0 {
-        return;
-    }
-    for y in by0..by1 {
-        for x in bx0..bx1 {
-            px[y * w + x] = READOUT_BG;
-        }
-    }
-    // Text: GDI into the same DIB via its DC. GDI leaves alpha=0 in the
-    // bytes it writes, so the box rows are forced opaque AFTER drawing.
-    let wide: Vec<u16> = label.encode_utf16().collect();
-    // SAFETY: DC is our scratch DC; the DIB is selected into it.
-    unsafe {
-        let _ = SetBkMode(dc, TRANSPARENT);
-        // COLORREF is 0x00BBGGRR.
-        let _ = SetTextColor(
-            dc,
-            COLORREF((ACCENT[2] as u32) << 16 | (ACCENT[1] as u32) << 8 | ACCENT[0] as u32),
-        );
-        let _ = TextOutW(dc, bx0 as i32 + 8, by0 as i32 + 4, &wide);
-    }
-    for y in by0..by1 {
-        for x in bx0..bx1 {
-            px[y * w + x][3] = 255;
-        }
+
+    if full_paint {
+        Some(None)
+    } else {
+        dirty.map(|r| Some(r.to_win32_rect()))
     }
 }
 
-/// Rough label width for the readout (system font ≈ 8 px per char).
-fn estimate_text_w(s: &str) -> i32 {
-    8 * s.chars().count() as i32
+/// Fallback label width when `GetTextExtentPoint32W` is unavailable.
+fn estimate_text_w(s: &str, scale: f64) -> i32 {
+    (8.0 * scale * s.chars().count() as f64).round() as i32
 }
 
 /// Enumerate physical monitor rects via `EnumDisplayMonitors` +
@@ -507,6 +844,35 @@ impl Win32RegionSelector {
     /// messages; callers run it on a blocking thread, matching the existing
     /// picker flow.
     pub fn select_region(&self) -> Result<Option<CaptureRect>, Failure> {
+        let result = self.select_region_with_dpi()?;
+        match result {
+            Some((rect, region)) => {
+                if !region.excluded_from_capture {
+                    std::thread::sleep(crate::capture::OVERLAY_HIDE_GRACE);
+                }
+                Ok(Some(rect))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Run the per-monitor selection under `PER_MONITOR_AWARE_V2` and return
+    /// the matched `HMONITOR`, already-validated monitor-local physical crop
+    /// rect, and whether every overlay window was excluded from capture via
+    /// `WDA_EXCLUDEFROMCAPTURE`. Does NOT sleep `OVERLAY_HIDE_GRACE` — callers
+    /// decide between `DwmFlush()` and `OVERLAY_HIDE_GRACE` based on
+    /// `excluded_from_capture`.
+    pub fn select_region_on_monitor(&self) -> Result<Option<SelectedMonitorRegion>, CaptureError> {
+        match self.select_region_with_dpi() {
+            Ok(Some((_, region))) => Ok(Some(region)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(CaptureError::Failed(e)),
+        }
+    }
+
+    fn select_region_with_dpi(
+        &self,
+    ) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
         // Force physical-pixel coordinates on this thread for the whole
         // interaction, regardless of the host process's DPI awareness.
         // SAFETY: thread-local context switch, restored right after.
@@ -520,7 +886,7 @@ impl Win32RegionSelector {
         result
     }
 
-    fn select_region_inner(&self) -> Result<Option<CaptureRect>, Failure> {
+    fn select_region_inner(&self) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
         let monitors: Vec<MonEntry> = enumerate_monitors()?
             .into_iter()
             .map(|(hmon, rect)| MonEntry {
@@ -544,20 +910,24 @@ impl Win32RegionSelector {
         }
         let cname = class_name_wide();
 
-        let mut shared = Shared {
+        let monitor_count = monitors.len();
+        let shared = RefCell::new(Shared {
             monitors,
             scratch: Vec::new(),
             hwnds: Vec::new(),
             drag: None,
             cur: (0.0, 0.0),
+            dirty_monitor: None,
             done: None,
-        };
+        });
+        let shared_ptr = &shared as *const RefCell<Shared> as isize;
 
         // One topmost layered tool window per monitor + its render scratch.
-        // SAFETY: screen DC for DIB creation.
-        let screen_dc = unsafe { GetDC(None) };
-        for idx in 0..shared.monitors.len() {
-            let mon = shared.monitors[idx];
+        // RAII guard ensures ReleaseDC runs even if CreateWindowExW fails.
+        let mut excluded_from_capture = true;
+        let screen_dc = ScreenDcGuard::acquire();
+        for idx in 0..monitor_count {
+            let mon = shared.borrow().monitors[idx];
             // SAFETY: class registered above; ex-style/tool/topmost keeps
             // the overlay off the taskbar and above normal windows.
             let hwnd = unsafe {
@@ -584,13 +954,17 @@ impl Win32RegionSelector {
                 // click-blocking topmost overlay leaks onto the screen
                 // with a dangling USERDATA pointer.
                 Err(_) => {
-                    destroy_overlays(&mut shared);
+                    let _ = destroy_overlays(&shared);
                     return Err(Failure::Capture);
                 }
             };
-            // SAFETY: our window, this thread.
+            // SAFETY: our window, this thread. Exclude from WGC capture
+            // (Windows 10 2004+) so capture.rs can skip the 250 ms hide grace.
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut shared as *mut Shared as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr);
+                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+                    excluded_from_capture = false;
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -607,22 +981,31 @@ impl Win32RegionSelector {
             }
             let scratch =
                 // SAFETY: screen DC valid; monitor dimensions > 0.
-                unsafe { Scratch::new(screen_dc, mon.rect.width as i32, mon.rect.height as i32) };
-            shared.hwnds.push(hwnd);
-            shared.scratch.push(scratch);
+                unsafe {
+                    Scratch::new(
+                        screen_dc.0,
+                        mon.rect.width as i32,
+                        mon.rect.height as i32,
+                        mon.scale,
+                    )
+                };
+            let mut s = shared.borrow_mut();
+            s.hwnds.push(hwnd);
+            s.scratch.push(scratch);
         }
-        // SAFETY: paired with GetDC above.
-        let _ = unsafe { ReleaseDC(None, screen_dc) };
+        drop(screen_dc);
 
         // Initial dim frame on every overlay.
-        for idx in 0..shared.hwnds.len() {
-            redraw(&mut shared, idx);
+        let hwnd_count = shared.borrow().hwnds.len();
+        for idx in 0..hwnd_count {
+            redraw(&shared, idx);
         }
         // Raise the first overlay so Esc has a shot at reaching us (best
         // effort: foreground activation may be denied; right-click always
         // cancels).
-        if let Some(&first) = shared.hwnds.first() {
-            // SAFETY: our window.
+        let first_hwnd = shared.borrow().hwnds.first().copied();
+        if let Some(first) = first_hwnd {
+            // SAFETY: our window; no borrow held across Win32 call.
             let _ = unsafe { SetForegroundWindow(first) };
         }
 
@@ -630,9 +1013,9 @@ impl Win32RegionSelector {
         // a busy loop and the GetMessage-cannot-be-unblocked problem.
         let deadline = Instant::now() + OVERLAY_SELECT_TIMEOUT;
         let mut msg = MSG::default();
-        while shared.done.is_none() {
+        while shared.borrow().done.is_none() {
             if Instant::now() >= deadline {
-                shared.done = Some(Outcome::TimedOut);
+                shared.borrow_mut().done = Some(Outcome::TimedOut);
                 break;
             }
             // SAFETY: no handles; wake on any input for this thread.
@@ -641,37 +1024,48 @@ impl Win32RegionSelector {
             }
             // SAFETY: msg buffer valid for the call.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                // SAFETY: standard translate/dispatch of a removed message.
+                // SAFETY: standard translate/dispatch of a removed message;
+                // no RefCell borrow is held during DispatchMessageW.
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                if shared.done.is_some() {
+                if shared.borrow().done.is_some() {
                     break;
+                }
+            }
+            if shared.borrow().done.is_none() {
+                let dirty = shared.borrow_mut().dirty_monitor.take();
+                if let Some(idx) = dirty {
+                    redraw(&shared, idx);
                 }
             }
         }
 
-        // Result BEFORE dropping Shared (the wndproc reads it until destroy).
-        let outcome = shared.done.take();
+        // Result BEFORE dropping Shared.
+        let outcome = shared.borrow_mut().done.take();
 
-        // Destroy every overlay and pump until the destroys settle, so no
-        // overlay pixel can land in the capture.
-        destroy_overlays(&mut shared);
-        pump_until_settled(&shared, &mut msg);
-
-        // Let the compositor retire the last overlay frame before capture.
-        std::thread::sleep(crate::capture::OVERLAY_HIDE_GRACE);
+        // Clear USERDATA on every overlay, destroy it, and pump until the
+        // destroys settle, so no overlay pixel can land in the capture.
+        let hwnds = destroy_overlays(&shared);
+        pump_until_settled(&hwnds, &mut msg);
 
         match outcome {
             Some(Outcome::Selected(rect)) => {
                 // Defensive double-check against the tested pure mapping: a
                 // clamped selection must be fully inside one monitor. Fail
                 // loudly rather than crop a wrong region.
-                let rects: Vec<CaptureRect> = shared.monitors.iter().map(|m| m.rect).collect();
-                monitor_local_crop(&rects, rect)
-                    .map(|_| Some(rect))
-                    .ok_or(Failure::Capture)
+                let s = shared.borrow();
+                let rects: Vec<CaptureRect> = s.monitors.iter().map(|m| m.rect).collect();
+                let (idx, local) = monitor_local_crop(&rects, rect).ok_or(Failure::Capture)?;
+                Ok(Some((
+                    rect,
+                    SelectedMonitorRegion {
+                        monitor: s.monitors[idx].hmon,
+                        local,
+                        excluded_from_capture,
+                    },
+                )))
             }
             Some(Outcome::Cancelled) => Ok(None),
             Some(Outcome::TimedOut) | None => Err(Failure::Timeout),
@@ -679,26 +1073,28 @@ impl Win32RegionSelector {
     }
 }
 
-/// Destroy every overlay window and clear its USERDATA (H1 helper, shared
+/// Clear USERDATA on every overlay window and destroy it (H1 helper, shared
 /// by the normal teardown and the mid-creation failure path). Must run
-/// BEFORE `Shared` goes out of scope — until then the wndproc may still
-/// read it for destroy-time messages.
-fn destroy_overlays(shared: &mut Shared) {
-    for &hwnd in &shared.hwnds {
-        // SAFETY: our window on this thread.
+/// BEFORE `Shared` goes out of scope: USERDATA is cleared BEFORE
+/// `DestroyWindow` so synchronous `WM_DESTROY` / `WM_NCDESTROY` callbacks
+/// never touch `Shared`.
+fn destroy_overlays(shared_cell: &RefCell<Shared>) -> Vec<HWND> {
+    let hwnds: Vec<HWND> = shared_cell.borrow_mut().hwnds.drain(..).collect();
+    for &hwnd in &hwnds {
+        // SAFETY: our window on this thread; no RefCell borrow is held.
         unsafe {
-            let _ = DestroyWindow(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = DestroyWindow(hwnd);
         }
     }
+    hwnds
 }
 
 /// Drain the message queue until the overlay destroys have settled: exit
 /// EARLY once nothing is pending and every overlay HWND is gone (two
 /// consecutive quiet polls), capped at 1 s so a wedged queue cannot hang
 /// the capture. Without the early exit every capture paid the full second.
-fn pump_until_settled(shared: &Shared, msg: &mut MSG) {
+fn pump_until_settled(hwnds: &[HWND], msg: &mut MSG) {
     let settle_by = Instant::now() + std::time::Duration::from_secs(1);
     let mut quiet_polls = 0u32;
     while Instant::now() < settle_by {
@@ -713,7 +1109,7 @@ fn pump_until_settled(shared: &Shared, msg: &mut MSG) {
             drained = true;
         }
         // SAFETY: read-only window-liveness query.
-        let any_alive = shared.hwnds.iter().any(|h| {
+        let any_alive = hwnds.iter().any(|h| {
             unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(*h)) }.as_bool()
         });
         if drained || any_alive {
@@ -762,5 +1158,44 @@ mod tests {
             ensure_overlay_class(hinstance),
             "second registration in the same process must succeed (B1)"
         );
+    }
+
+    #[test]
+    fn bgra_to_colorref_preserves_rgb_channels() {
+        // ACCENT is #00FF41 (R=0x00, G=0xFF, B=0x41); COLORREF is 0x00BBGGRR.
+        assert_eq!(bgra_to_colorref(ACCENT), COLORREF(0x0041_FF00));
+        // Pure red in BGRA is [0x00, 0x00, 0xFF, 0xFF] -> COLORREF 0x0000_00FF.
+        assert_eq!(
+            bgra_to_colorref([0x00, 0x00, 0xFF, 0xFF]),
+            COLORREF(0x0000_00FF)
+        );
+    }
+
+    #[test]
+    fn pixel_rect_union_covers_both_regions() {
+        let a = PixelRect {
+            x0: 10,
+            y0: 20,
+            x1: 50,
+            y1: 60,
+        };
+        let b = PixelRect {
+            x0: 40,
+            y0: 5,
+            x1: 120,
+            y1: 45,
+        };
+        assert_eq!(
+            union_opt(Some(a), Some(b)),
+            Some(PixelRect {
+                x0: 10,
+                y0: 5,
+                x1: 120,
+                y1: 60,
+            })
+        );
+        assert_eq!(union_opt(None, Some(b)), Some(b));
+        assert_eq!(union_opt(Some(a), None), Some(a));
+        assert_eq!(union_opt(None, None), None);
     }
 }

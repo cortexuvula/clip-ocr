@@ -1,7 +1,7 @@
 //! Only native, on-device engines ship: Apple Vision (macOS), Tesseract (Linux)
 //! and `Windows.Media.Ocr` (Windows). No provider resolution, remote overrides,
 //! helpers or IPC image files exist here.
-use crate::core::{EngineId, Failure, OcrEngine, OcrResult};
+use crate::core::{CapturedImage, EngineId, Failure, OcrEngine, OcrResult, RecognizeOptions};
 use std::sync::Arc;
 // Vision candidate confidence is 0..1, NOT comparable to Tesseract's scale.
 pub const VISION_MIN_CONFIDENCE: f64 = 0.5;
@@ -43,8 +43,12 @@ pub fn languages() -> Result<Vec<String>, Failure> {
 pub struct MacVision;
 #[cfg(target_os = "macos")]
 impl OcrEngine for MacVision {
-    fn recognize(&self, png: &[u8], language: &str) -> Result<OcrResult, Failure> {
-        mac::recognize(png, language)
+    fn recognize(
+        &self,
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<OcrResult, Failure> {
+        mac::recognize(image, options)
     }
     fn confidence_threshold(&self) -> Option<f64> {
         Some(VISION_MIN_CONFIDENCE)
@@ -54,7 +58,7 @@ impl OcrEngine for MacVision {
 mod mac {
     use super::*;
     use objc2::{rc::autoreleasepool, AnyThread, ClassType};
-    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSProcessInfo, NSString};
     use objc2_vision::{
         VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
     };
@@ -69,15 +73,40 @@ mod mac {
             Ok(languages.iter().map(|s| s.to_string()).collect())
         })
     }
-    pub fn recognize(png: &[u8], language: &str) -> Result<OcrResult, Failure> {
+    pub fn recognize(
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<OcrResult, Failure> {
         autoreleasepool(|_| {
             let request = VNRecognizeTextRequest::new();
             request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
             request.setUsesLanguageCorrection(true);
-            request.setRecognitionLanguages(&NSArray::from_retained_slice(&[NSString::from_str(
-                language,
-            )]));
-            let data = NSData::with_bytes(png);
+            let mut langs = vec![options.language.as_str()];
+            for sec in &options.secondary_languages {
+                if !sec.is_empty() && !langs.contains(&sec.as_str()) {
+                    langs.push(sec.as_str());
+                }
+            }
+            let ns_langs: Vec<_> = langs.into_iter().map(NSString::from_str).collect();
+            request.setRecognitionLanguages(&NSArray::from_retained_slice(&ns_langs));
+            // automaticallyDetectsLanguage requires macOS 13+; Info.plist
+            // targets macOS 12.0, so gate at runtime via NSProcessInfo.
+            let macos_13_or_newer = NSProcessInfo::processInfo()
+                .operatingSystemVersion()
+                .majorVersion
+                >= 13;
+            if macos_13_or_newer && options.secondary_languages.is_empty() {
+                request.setAutomaticallyDetectsLanguage(true);
+            }
+            let owned_png;
+            let png_bytes: &[u8] = match image {
+                CapturedImage::Png(bytes) => bytes.as_slice(),
+                CapturedImage::Rgba { .. } => {
+                    owned_png = image.to_png()?;
+                    &owned_png
+                }
+            };
+            let data = NSData::with_bytes(png_bytes);
             let handler = VNImageRequestHandler::initWithData_options(
                 VNImageRequestHandler::alloc(),
                 &data,
@@ -106,12 +135,158 @@ mod mac {
         })
     }
 }
+/// Decode a `CapturedImage` once (zero PNG decoding for `Rgba`) for engines
+/// that consume raw pixel frames.
+#[cfg(any(target_os = "linux", test))]
+fn decode_captured_image(image: &CapturedImage) -> Result<image::DynamicImage, Failure> {
+    match image {
+        CapturedImage::Png(bytes) => {
+            let mut reader = image::ImageReader::with_format(
+                std::io::Cursor::new(bytes),
+                image::ImageFormat::Png,
+            );
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(crate::core::MAX_DIMENSION);
+            limits.max_image_height = Some(crate::core::MAX_DIMENSION);
+            limits.max_alloc = Some(crate::core::MAX_PIXELS * 8);
+            reader.limits(limits);
+            reader.decode().map_err(|_| Failure::InvalidPng)
+        }
+        CapturedImage::Rgba {
+            width,
+            height,
+            pixels,
+        } => image::RgbaImage::from_raw(*width, *height, pixels.clone())
+            .map(image::DynamicImage::ImageRgba8)
+            .ok_or(Failure::InvalidPng),
+    }
+}
+
+/// Mean luminance of the 1-pixel perimeter of a grayscale image.
+#[cfg(any(target_os = "linux", test))]
+fn border_mean_luma(gray: &image::GrayImage) -> u8 {
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return 255;
+    }
+    let mut sum: u64 = 0;
+    let mut count: u64 = 0;
+    for x in 0..w {
+        sum += u64::from(gray.get_pixel(x, 0).0[0]);
+        count += 1;
+        if h > 1 {
+            sum += u64::from(gray.get_pixel(x, h - 1).0[0]);
+            count += 1;
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        sum += u64::from(gray.get_pixel(0, y).0[0]);
+        count += 1;
+        if w > 1 {
+            sum += u64::from(gray.get_pixel(w - 1, y).0[0]);
+            count += 1;
+        }
+    }
+    sum.checked_div(count).map_or(255, |v| v as u8)
+}
+
+/// Preprocess a captured image into a 1-bpp grayscale frame for Tesseract:
+/// 1. Detect dark-mode UI (light text on dark background) and invert so
+///    Tesseract always sees dark ink on a light background.
+/// 2. Upscale small desktop crops (< 120 px tall or < 200 px wide) 2×–3×
+///    bounded by `MAX_DIMENSION` / `MAX_PIXELS`.
+/// 3. Add a 16 px quiet border matching the background luminance so glyphs
+///    near the crop boundary are not clipped.
+#[cfg(any(target_os = "linux", test))]
+fn preprocess_for_tesseract(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
+    let mut gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return (w, h, gray.into_raw());
+    }
+    let border_luma = border_mean_luma(&gray);
+    let total_sum: u64 = gray.as_raw().iter().map(|&p| u64::from(p)).sum();
+    let mean_luma = (total_sum / (u64::from(w) * u64::from(h))) as u8;
+    if border_luma < 128 && mean_luma < 128 {
+        for p in gray.as_mut() {
+            *p = 255 - *p;
+        }
+    }
+    if h < 120 || w < 200 {
+        let desired_scale: u32 = if h < 48 { 3 } else { 2 };
+        let mut scale = desired_scale;
+        while scale > 1 {
+            let sw = u64::from(w) * u64::from(scale);
+            let sh = u64::from(h) * u64::from(scale);
+            if sw <= u64::from(crate::core::MAX_DIMENSION)
+                && sh <= u64::from(crate::core::MAX_DIMENSION)
+                && sw * sh <= crate::core::MAX_PIXELS
+            {
+                break;
+            }
+            scale -= 1;
+        }
+        if scale > 1 {
+            gray = image::imageops::resize(
+                &gray,
+                w * scale,
+                h * scale,
+                image::imageops::FilterType::CatmullRom,
+            );
+        }
+    }
+    const PAD: u32 = 16;
+    let (gw, gh) = gray.dimensions();
+    let pw = u64::from(gw) + u64::from(PAD) * 2;
+    let ph = u64::from(gh) + u64::from(PAD) * 2;
+    if pw <= u64::from(crate::core::MAX_DIMENSION)
+        && ph <= u64::from(crate::core::MAX_DIMENSION)
+        && pw * ph <= crate::core::MAX_PIXELS
+    {
+        let bg = border_mean_luma(&gray);
+        let fill = if bg >= 200 { 255 } else { bg };
+        let mut padded = image::GrayImage::from_pixel(pw as u32, ph as u32, image::Luma([fill]));
+        image::imageops::overlay(&mut padded, &gray, i64::from(PAD), i64::from(PAD));
+        (padded.width(), padded.height(), padded.into_raw())
+    } else {
+        (gw, gh, gray.into_raw())
+    }
+}
+
+/// Join a primary Tesseract language code with deduplicated, resolved secondary
+/// language codes using Tesseract's `+` multi-language syntax (`eng+deu`).
+#[cfg(any(target_os = "linux", test))]
+fn join_tesseract_languages(
+    primary: &str,
+    secondary: &[String],
+    mut resolve_secondary: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut langs = vec![primary.to_owned()];
+    for raw in secondary {
+        if let Some(code) = resolve_secondary(raw) {
+            if !code.is_empty() && !langs.contains(&code) {
+                langs.push(code);
+            }
+        }
+    }
+    langs.join("+")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn normalize_linux_language(code: &str) -> String {
+    linux::normalize(code)
+}
+
 #[cfg(target_os = "linux")]
 pub struct TesseractEngine;
 #[cfg(target_os = "linux")]
 impl OcrEngine for TesseractEngine {
-    fn recognize(&self, png: &[u8], language: &str) -> Result<OcrResult, Failure> {
-        linux::recognize(png, language)
+    fn recognize(
+        &self,
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<OcrResult, Failure> {
+        linux::recognize(image, options)
     }
     fn confidence_threshold(&self) -> Option<f64> {
         // Tesseract exposes word-level confidences but the Rust binding does
@@ -222,9 +397,11 @@ mod linux {
         mapped.to_owned()
     }
 
-    /// `TESSDATA_PREFIX`, if the environment sets it.
-    fn env_prefix() -> Option<std::path::PathBuf> {
-        std::env::var_os("TESSDATA_PREFIX").map(std::path::PathBuf::from)
+    /// `TESSDATA_PREFIX`, if the environment sets a non-empty value.
+    pub(super) fn env_prefix() -> Option<std::path::PathBuf> {
+        std::env::var_os("TESSDATA_PREFIX")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
     }
 
     pub fn languages() -> Result<Vec<String>, Failure> {
@@ -255,10 +432,13 @@ mod linux {
         crate::tessdata::resolve_in(dirs, lang).map(|p| p.to_string_lossy().into_owned())
     }
 
-    pub fn recognize(png: &[u8], language: &str) -> Result<OcrResult, Failure> {
+    pub fn recognize(
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<OcrResult, Failure> {
         recognize_in(
-            png,
-            language,
+            image,
+            options,
             &crate::tessdata::search_dirs(env_prefix().as_deref()),
         )
     }
@@ -266,16 +446,43 @@ mod linux {
     /// The same initialization/recognition path, with host discovery supplied by
     /// the caller. No engine override: always the local Tesseract implementation.
     pub(super) fn recognize_in(
-        png: &[u8],
-        language: &str,
+        image: &CapturedImage,
+        options: &RecognizeOptions,
         dirs: &[std::path::PathBuf],
     ) -> Result<OcrResult, Failure> {
-        let lang = normalize(language);
-        let datapath = datapath_for(dirs, &lang);
-        // tesseract's API is builder-style: set_image_from_mem consumes self.
+        let language = options.language.as_str();
+        let (primary, datapath) = if let Some(exact) = datapath_for(dirs, language) {
+            (language.to_owned(), Some(exact))
+        } else {
+            let lang = normalize(language);
+            let datapath = datapath_for(dirs, &lang);
+            (lang, datapath)
+        };
+        let resolved_dir = datapath.as_deref().map(std::path::Path::new);
+        let lang = join_tesseract_languages(&primary, &options.secondary_languages, |raw| {
+            if let Some(dir) = resolved_dir {
+                if crate::tessdata::has_language(dir, raw) {
+                    Some(raw.to_owned())
+                } else {
+                    let norm = normalize(raw);
+                    crate::tessdata::has_language(dir, &norm).then_some(norm)
+                }
+            } else if datapath_for(dirs, raw).is_some() {
+                Some(raw.to_owned())
+            } else {
+                Some(normalize(raw))
+            }
+        });
+        let decoded = decode_captured_image(image)?;
+        let (width, height, gray) = preprocess_for_tesseract(&decoded);
+        let width = i32::try_from(width).map_err(|_| Failure::Engine)?;
+        let height = i32::try_from(height).map_err(|_| Failure::Engine)?;
+        // tesseract's API is builder-style: set_frame/set_variable consume self.
         let mut tess = tesseract::Tesseract::new(datapath.as_deref(), Some(&lang))
             .map_err(|_| Failure::Engine)?
-            .set_image_from_mem(png)
+            .set_frame(&gray, width, height, 1, width)
+            .map_err(|_| Failure::Engine)?
+            .set_variable("user_defined_dpi", "300")
             .map_err(|_| Failure::Engine)?;
         let text = tess.get_text().map_err(|_| Failure::Engine)?;
         Ok(OcrResult {
@@ -285,12 +492,131 @@ mod linux {
     }
 }
 
+/// Proportionally fit `(width, height)` inside `max_dim × max_dim`, returning
+/// `Some((scaled_w, scaled_h))` only when downscaling is needed (each output
+/// dimension clamped to `1..=max_dim`).
+#[cfg(any(target_os = "windows", test))]
+fn fit_max_dimension(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if max_dim == 0 || (width <= max_dim && height <= max_dim) {
+        return None;
+    }
+    let scale = f64::from(max_dim) / f64::from(width.max(height));
+    let scaled_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_dim);
+    let scaled_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_dim);
+    Some((scaled_w, scaled_h))
+}
+
+/// Compute target dimensions for `Windows.Media.Ocr`: downscale images exceeding
+/// `max_dim`, and upscale tiny crops (< 64 px tall) bounded by `max_dim` and
+/// `MAX_PIXELS`.
+#[cfg(any(target_os = "windows", test))]
+fn fit_winrt_dimensions(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return None;
+    }
+    if width > max_dim || height > max_dim {
+        return fit_max_dimension(width, height, max_dim);
+    }
+    const MIN_HEIGHT: u32 = 64;
+    if height < MIN_HEIGHT {
+        let desired = (f64::from(MIN_HEIGHT) / f64::from(height)).ceil().min(3.0);
+        let max_by_dim = f64::from(max_dim) / f64::from(width.max(height));
+        let max_by_pixels =
+            (crate::core::MAX_PIXELS as f64 / (f64::from(width) * f64::from(height))).sqrt();
+        let scale = desired.min(max_by_dim).min(max_by_pixels);
+        if scale > 1.0 {
+            let scaled_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_dim);
+            let scaled_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_dim);
+            if (scaled_w > width || scaled_h > height)
+                && u64::from(scaled_w) * u64::from(scaled_h) <= crate::core::MAX_PIXELS
+            {
+                return Some((scaled_w, scaled_h));
+            }
+        }
+    }
+    None
+}
+
+/// Convert tightly-packed RGBA8 pixels into BGRA8 premultiplied alpha for
+/// `SoftwareBitmap::CreateCopyWithAlphaFromBuffer`.
+#[cfg(any(target_os = "windows", test))]
+fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        } else if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            out.extend_from_slice(&[b, g, r, px[3]]);
+        }
+    }
+    out
+}
+
+/// Prepare a raw RGBA8 region directly for WinRT `SoftwareBitmap` without any
+/// PNG encode/decode: scale down above `max_dim`, upscale+pad tiny crops
+/// (< 64 px tall), and convert RGBA8 -> BGRA8 premultiplied.
+#[cfg(any(target_os = "windows", test))]
+fn prepare_winrt_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_dim: u32,
+) -> Result<(u32, u32, Vec<u8>), Failure> {
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(Failure::InvalidPng)?;
+    if width == 0 || height == 0 || u64::try_from(rgba.len()).ok() != Some(expected) {
+        return Err(Failure::InvalidPng);
+    }
+    let tiny = height < 64;
+    if let Some((sw, sh)) = fit_winrt_dimensions(width, height, max_dim) {
+        let img =
+            image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or(Failure::InvalidPng)?;
+        let filter = if tiny {
+            image::imageops::FilterType::CatmullRom
+        } else {
+            image::imageops::FilterType::Triangle
+        };
+        let resized = image::imageops::resize(&img, sw, sh, filter);
+        const PAD: u32 = 12;
+        if tiny {
+            let pw = u64::from(sw) + u64::from(PAD) * 2;
+            let ph = u64::from(sh) + u64::from(PAD) * 2;
+            if pw <= u64::from(max_dim)
+                && ph <= u64::from(max_dim)
+                && pw * ph <= crate::core::MAX_PIXELS
+            {
+                let fill = *resized.get_pixel(0, 0);
+                let mut padded = image::RgbaImage::from_pixel(pw as u32, ph as u32, fill);
+                image::imageops::overlay(&mut padded, &resized, i64::from(PAD), i64::from(PAD));
+                let bgra = rgba_to_bgra_premultiplied(padded.as_raw());
+                return Ok((padded.width(), padded.height(), bgra));
+            }
+        }
+        let bgra = rgba_to_bgra_premultiplied(resized.as_raw());
+        Ok((resized.width(), resized.height(), bgra))
+    } else {
+        Ok((width, height, rgba_to_bgra_premultiplied(rgba)))
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub struct WinRtEngine;
 #[cfg(target_os = "windows")]
 impl OcrEngine for WinRtEngine {
-    fn recognize(&self, png: &[u8], language: &str) -> Result<OcrResult, Failure> {
-        winrt::recognize(png, language)
+    fn recognize(
+        &self,
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<OcrResult, Failure> {
+        winrt::recognize(image, options)
     }
     fn confidence_threshold(&self) -> Option<f64> {
         // This windows-rs binding does not surface per-word confidence, so gate
@@ -304,7 +630,10 @@ mod winrt {
     use super::*;
     use windows::{
         Globalization::Language,
-        Graphics::Imaging::{BitmapDecoder, SoftwareBitmap},
+        Graphics::Imaging::{
+            BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
+            BitmapTransform, ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
+        },
         Media::Ocr::OcrEngine,
         Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
     };
@@ -319,38 +648,94 @@ mod winrt {
         Ok(out)
     }
 
-    /// Decode a PNG into a SoftwareBitmap that Windows.Media.Ocr accepts.
-    fn software_bitmap(png: &[u8]) -> Result<SoftwareBitmap, Failure> {
-        let stream = InMemoryRandomAccessStream::new().map_err(|_| Failure::Engine)?;
-        let writer = DataWriter::CreateDataWriter(&stream).map_err(|_| Failure::Engine)?;
-        writer.WriteBytes(png).map_err(|_| Failure::Engine)?;
-        writer
-            .StoreAsync()
-            .map_err(|_| Failure::Engine)?
-            .join()
-            .map_err(|_| Failure::Engine)?;
-        writer
-            .FlushAsync()
-            .map_err(|_| Failure::Engine)?
-            .join()
-            .map_err(|_| Failure::Engine)?;
-        stream.Seek(0).map_err(|_| Failure::Engine)?;
-        let decoder = BitmapDecoder::CreateAsync(&stream)
-            .map_err(|_| Failure::Engine)?
-            .join()
-            .map_err(|_| Failure::Engine)?;
-        decoder
-            .GetSoftwareBitmapAsync()
-            .map_err(|_| Failure::Engine)?
-            .join()
-            .map_err(|_| Failure::Engine)
+    /// Build a WinRT `SoftwareBitmap` directly from raw RGBA8 pixels (zero PNG
+    /// encode/decode) or from a PNG byte slice via `BitmapDecoder`, enforcing
+    /// `OcrEngine::MaxImageDimension` and upscaling tiny crops.
+    fn software_bitmap(image: &CapturedImage) -> Result<SoftwareBitmap, Failure> {
+        let max_dim = OcrEngine::MaxImageDimension().map_err(|_| Failure::Engine)?;
+        match image {
+            CapturedImage::Rgba {
+                width,
+                height,
+                pixels,
+            } => {
+                let (out_w, out_h, bgra) = prepare_winrt_rgba(*width, *height, pixels, max_dim)?;
+                let w = i32::try_from(out_w).map_err(|_| Failure::Engine)?;
+                let h = i32::try_from(out_h).map_err(|_| Failure::Engine)?;
+                let writer = DataWriter::new().map_err(|_| Failure::Engine)?;
+                writer.WriteBytes(&bgra).map_err(|_| Failure::Engine)?;
+                let buffer = writer.DetachBuffer().map_err(|_| Failure::Engine)?;
+                SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+                    &buffer,
+                    BitmapPixelFormat::Bgra8,
+                    w,
+                    h,
+                    BitmapAlphaMode::Premultiplied,
+                )
+                .map_err(|_| Failure::Engine)
+            }
+            CapturedImage::Png(png) => {
+                let stream = InMemoryRandomAccessStream::new().map_err(|_| Failure::Engine)?;
+                let writer = DataWriter::CreateDataWriter(&stream).map_err(|_| Failure::Engine)?;
+                writer.WriteBytes(png).map_err(|_| Failure::Engine)?;
+                writer
+                    .StoreAsync()
+                    .map_err(|_| Failure::Engine)?
+                    .join()
+                    .map_err(|_| Failure::Engine)?;
+                writer
+                    .FlushAsync()
+                    .map_err(|_| Failure::Engine)?
+                    .join()
+                    .map_err(|_| Failure::Engine)?;
+                stream.Seek(0).map_err(|_| Failure::Engine)?;
+                let decoder = BitmapDecoder::CreateAsync(&stream)
+                    .map_err(|_| Failure::Engine)?
+                    .join()
+                    .map_err(|_| Failure::Engine)?;
+                let width = decoder.PixelWidth().map_err(|_| Failure::Engine)?;
+                let height = decoder.PixelHeight().map_err(|_| Failure::Engine)?;
+                if let Some((scaled_w, scaled_h)) = fit_winrt_dimensions(width, height, max_dim) {
+                    let transform = BitmapTransform::new().map_err(|_| Failure::Engine)?;
+                    transform
+                        .SetScaledWidth(scaled_w)
+                        .map_err(|_| Failure::Engine)?;
+                    transform
+                        .SetScaledHeight(scaled_h)
+                        .map_err(|_| Failure::Engine)?;
+                    transform
+                        .SetInterpolationMode(BitmapInterpolationMode::Fant)
+                        .map_err(|_| Failure::Engine)?;
+                    decoder
+                        .GetSoftwareBitmapTransformedAsync(
+                            BitmapPixelFormat::Bgra8,
+                            BitmapAlphaMode::Premultiplied,
+                            &transform,
+                            ExifOrientationMode::IgnoreExifOrientation,
+                            ColorManagementMode::DoNotColorManage,
+                        )
+                        .map_err(|_| Failure::Engine)?
+                        .join()
+                        .map_err(|_| Failure::Engine)
+                } else {
+                    decoder
+                        .GetSoftwareBitmapAsync()
+                        .map_err(|_| Failure::Engine)?
+                        .join()
+                        .map_err(|_| Failure::Engine)
+                }
+            }
+        }
     }
 
-    pub fn recognize(png: &[u8], language: &str) -> Result<OcrResult, Failure> {
-        let bitmap = software_bitmap(png)?;
+    pub fn recognize(
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<OcrResult, Failure> {
+        let bitmap = software_bitmap(image)?;
         // Prefer the requested language; fall back to user-profile languages so
         // a stale "en-US" config keeps working when the OS language differs.
-        let engine = Language::CreateLanguage(&language.into())
+        let engine = Language::CreateLanguage(&options.language.as_str().into())
             .ok()
             .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
             .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
@@ -395,7 +780,12 @@ mod tests {
             .write_to(&mut buffer, image::ImageFormat::Png)
             .unwrap();
         let engine = create(EngineId::MacVision).unwrap();
-        let result = engine.recognize(buffer.get_ref(), "en-US").unwrap();
+        let result = engine
+            .recognize(
+                &CapturedImage::from_png(buffer.into_inner()),
+                &RecognizeOptions::new("en-US"),
+            )
+            .unwrap();
         assert!(result.text.is_empty());
         assert!(result.confidence.is_none());
     }
@@ -434,7 +824,10 @@ mod tests {
             .unwrap();
         let result = create(EngineId::MacVision)
             .unwrap()
-            .recognize(buffer.get_ref(), "en-US")
+            .recognize(
+                &CapturedImage::from_png(buffer.into_inner()),
+                &RecognizeOptions::new("en-US"),
+            )
             .unwrap();
         assert!(
             result.text.to_uppercase().contains("HELLO"),
@@ -449,6 +842,118 @@ mod tests {
             Err(Failure::Unsupported)
         ));
         assert!(matches!(create(EngineId::WinRt), Err(Failure::Unsupported)));
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn fit_max_dimension_downscales_proportionally_and_clamps_to_at_least_one() {
+        assert_eq!(fit_max_dimension(1920, 1080, 2600), None);
+        assert_eq!(fit_max_dimension(2600, 2600, 2600), None);
+        assert_eq!(fit_max_dimension(3840, 2160, 0), None);
+        assert_eq!(fit_max_dimension(3840, 2160, 2600), Some((2600, 1463)));
+        assert_eq!(fit_max_dimension(1080, 3840, 2600), Some((731, 2600)));
+        assert_eq!(fit_max_dimension(5000, 5000, 2600), Some((2600, 2600)));
+        assert_eq!(fit_max_dimension(16_384, 1, 2600), Some((2600, 1)));
+        assert_eq!(fit_max_dimension(1, 16_384, 2600), Some((1, 2600)));
+    }
+
+    #[test]
+    fn fit_winrt_dimensions_upscales_tiny_crops_and_bounds_by_max_dim() {
+        assert_eq!(fit_winrt_dimensions(800, 200, 2600), None);
+        assert_eq!(fit_winrt_dimensions(3840, 2160, 2600), Some((2600, 1463)));
+        // 100x24 -> 3x -> 300x72 (>= 64px tall).
+        assert_eq!(fit_winrt_dimensions(100, 24, 2600), Some((300, 72)));
+        // 200x40 -> 2x -> 400x80.
+        assert_eq!(fit_winrt_dimensions(200, 40, 2600), Some((400, 80)));
+        // Very wide tiny strip capped by max_dim.
+        let wide = fit_winrt_dimensions(2000, 24, 2600).unwrap();
+        assert!(wide.0 <= 2600 && wide.1 > 24);
+    }
+
+    #[test]
+    fn prepare_winrt_rgba_converts_bgra_and_pads_tiny_crops() {
+        let rgba = vec![10, 20, 30, 255, 200, 100, 50, 128];
+        assert_eq!(
+            rgba_to_bgra_premultiplied(&rgba),
+            vec![30, 20, 10, 255, 25, 50, 100, 128]
+        );
+        // Normal crop: zero resize, direct BGRA conversion.
+        let normal = [10, 20, 30, 255].repeat(100 * 80);
+        let (w, h, bgra) = prepare_winrt_rgba(100, 80, &normal, 2600).unwrap();
+        assert_eq!((w, h), (100, 80));
+        assert_eq!(&bgra[..4], &[30, 20, 10, 255]);
+        // Tiny crop: upscaled + 12px border on each side.
+        let tiny = [240, 240, 240, 255].repeat(80 * 24);
+        let (tw, th, _) = prepare_winrt_rgba(80, 24, &tiny, 2600).unwrap();
+        assert_eq!((tw, th), (80 * 3 + 24, 24 * 3 + 24));
+    }
+
+    #[test]
+    fn preprocess_for_tesseract_upscales_pads_and_inverts_dark_mode() {
+        // Dark terminal crop (100x30): black background (16) with white stroke (240).
+        let mut dark = image::RgbaImage::from_pixel(100, 30, image::Rgba([16, 16, 16, 255]));
+        for y in 14..16 {
+            for x in 20..80 {
+                dark.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        let (w, h, pixels) = preprocess_for_tesseract(&image::DynamicImage::ImageRgba8(dark));
+        // 3x upscale (< 48px tall) + 16px border on each side.
+        assert_eq!((w, h), (100 * 3 + 32, 30 * 3 + 32));
+        assert_eq!(pixels.len(), (w * h) as usize);
+        // Dark background was inverted to bright (>= 230) so border is light.
+        assert!(
+            pixels[0] >= 230,
+            "expected inverted light border, got {}",
+            pixels[0]
+        );
+        // Center stroke was inverted to dark (<= 40).
+        let center_min = ((h / 2).saturating_sub(2)..=(h / 2 + 2))
+            .map(|y| pixels[(y * w + (w / 2)) as usize])
+            .min()
+            .unwrap();
+        assert!(
+            center_min <= 40,
+            "expected dark text after inversion, got {center_min}"
+        );
+
+        // Light background large crop (300x200): not inverted, not upscaled, only padded.
+        let light = image::RgbaImage::from_pixel(300, 200, image::Rgba([250, 250, 250, 255]));
+        let (lw, lh, lpx) = preprocess_for_tesseract(&image::DynamicImage::ImageRgba8(light));
+        assert_eq!((lw, lh), (332, 232));
+        assert_eq!(lpx[0], 255);
+    }
+
+    #[test]
+    fn join_tesseract_languages_dedupes_and_filters_unresolved_secondary() {
+        let joined = join_tesseract_languages(
+            "eng",
+            &[
+                "eng".to_owned(),
+                "de".to_owned(),
+                "deu".to_owned(),
+                "missing".to_owned(),
+                "jpn".to_owned(),
+            ],
+            |raw| match raw {
+                "de" | "deu" => Some("deu".to_owned()),
+                "jpn" => Some("jpn".to_owned()),
+                "eng" => Some("eng".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(joined, "eng+deu+jpn");
+    }
+
+    #[test]
+    fn decode_captured_image_handles_rgba_directly() {
+        let img = CapturedImage::from_rgba(4, 3, vec![255; 4 * 3 * 4]);
+        let decoded = decode_captured_image(&img).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 3));
     }
 }
 

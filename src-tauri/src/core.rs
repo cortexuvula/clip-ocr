@@ -5,7 +5,7 @@ use std::{
     io::Cursor,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -13,6 +13,7 @@ use std::{
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_PIXELS: u64 = 32_000_000;
+pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.5;
 pub const OCR_DEADLINE: Duration = Duration::from_secs(30);
 pub const PERMISSION_LINK: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -101,20 +102,90 @@ pub enum EngineId {
     #[serde(rename = "WinRT")]
     WinRt,
 }
+impl EngineId {
+    pub const fn current_platform() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::WinRt
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Tesseract
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Self::MacVision
+        }
+    }
+}
+/// In-memory captured region handed from `CaptureDevice` through `Pipeline` to
+/// `OcrEngine`. Keeping raw RGBA avoids redundant PNG encode/decode roundtrips
+/// on platforms whose capture API already yields raw pixels.
+#[derive(Clone, Debug)]
+pub enum CapturedImage {
+    Png(Vec<u8>),
+    Rgba {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
+}
+impl CapturedImage {
+    pub fn from_png(bytes: Vec<u8>) -> Self {
+        Self::Png(bytes)
+    }
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self::Rgba {
+            width,
+            height,
+            pixels,
+        }
+    }
+    pub fn to_png(&self) -> Result<Vec<u8>, Failure> {
+        match self {
+            Self::Png(bytes) => Ok(bytes.clone()),
+            Self::Rgba {
+                width,
+                height,
+                pixels,
+            } => crate::geometry::rgba_to_png(*width, *height, pixels),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecognizeOptions {
+    pub language: String,
+    pub secondary_languages: Vec<String>,
+    pub min_confidence: f32,
+}
+impl RecognizeOptions {
+    pub fn new(language: impl Into<String>) -> Self {
+        Self {
+            language: language.into(),
+            secondary_languages: Vec::new(),
+            min_confidence: DEFAULT_MIN_CONFIDENCE,
+        }
+    }
+}
 // Deliberately not Debug/Serialize: never emit recognized text into diagnostics.
 pub struct OcrResult {
     pub text: String,
     pub confidence: Option<f64>,
 }
+pub type Recognition = OcrResult;
 pub trait OcrEngine: Send + Sync {
-    fn recognize(&self, png: &[u8], language: &str) -> Result<OcrResult, Failure>;
+    fn recognize(
+        &self,
+        image: &CapturedImage,
+        options: &RecognizeOptions,
+    ) -> Result<Recognition, Failure>;
     fn confidence_threshold(&self) -> Option<f64> {
         None
     }
 }
 #[async_trait]
 pub trait CaptureDevice: Send + Sync {
-    async fn capture(&self) -> Result<Vec<u8>, CaptureError>;
+    async fn capture(&self) -> Result<CapturedImage, CaptureError>;
 }
 pub trait Clipboard: Send + Sync {
     fn write_text(&self, text: &str) -> Result<(), Failure>;
@@ -145,7 +216,7 @@ impl Drop for InFlightGuard {
 
 pub struct Pipeline {
     capture: Arc<dyn CaptureDevice>,
-    engine: Arc<dyn OcrEngine>,
+    engine: RwLock<Arc<dyn OcrEngine>>,
     clipboard: Arc<dyn Clipboard>,
     pub in_flight: Arc<AtomicBool>,
     engine_live: Arc<AtomicBool>,
@@ -159,17 +230,29 @@ impl Pipeline {
     ) -> Self {
         Self {
             capture,
-            engine,
+            engine: RwLock::new(engine),
             clipboard,
             in_flight: Arc::default(),
             engine_live: Arc::default(),
             deadline: OCR_DEADLINE,
         }
     }
+    pub fn set_engine(&self, engine: Arc<dyn OcrEngine>) {
+        *self.engine.write().unwrap_or_else(|e| e.into_inner()) = engine;
+    }
     pub fn busy(&self) -> bool {
         self.in_flight.load(Ordering::SeqCst) || self.engine_live.load(Ordering::SeqCst)
     }
     pub async fn run(&self, language: String, collapse: bool, feedback: &dyn Feedback) -> Outcome {
+        let options = RecognizeOptions::new(language);
+        self.run_with_options(&options, collapse, feedback).await
+    }
+    pub async fn run_with_options(
+        &self,
+        options: &RecognizeOptions,
+        collapse_line_breaks: bool,
+        feedback: &dyn Feedback,
+    ) -> Outcome {
         let Some(_flight) = InFlightGuard::acquire(&self.in_flight) else {
             return Outcome::new(Status::InProgress);
         };
@@ -179,17 +262,23 @@ impl Pipeline {
         let Some(engine_lease) = InFlightGuard::acquire(&self.engine_live) else {
             return Outcome::new(Status::InProgress);
         };
-        let png = match self.capture.capture().await {
-            Ok(png) => png,
+        let image = match self.capture.capture().await {
+            Ok(image) => image,
             Err(e) => return e.into(),
         };
         let _progress = feedback.recognizing();
-        let engine = self.engine.clone();
+        let engine = self
+            .engine
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let threshold = engine.confidence_threshold();
+        let options = options.clone();
+        let min_confidence = options.min_confidence;
         let task = tokio::task::spawn_blocking(move || {
             let _lease = engine_lease;
-            validate_png(&png).map_err(|_| Failure::InvalidPng)?;
-            engine.recognize(&png, &language)
+            validate_captured_image(&image)?;
+            engine.recognize(&image, &options)
         });
         let result = match tokio::time::timeout(self.deadline, task).await {
             Err(_) => return Outcome::failed(Failure::Timeout),
@@ -197,7 +286,7 @@ impl Pipeline {
             Ok(Ok(Err(e))) => return Outcome::failed(e),
             Ok(Ok(Ok(result))) => result,
         };
-        let text = if collapse {
+        let text = if collapse_line_breaks {
             result.text.split_whitespace().collect::<Vec<_>>().join(" ")
         } else {
             result.text.trim().to_owned()
@@ -205,7 +294,12 @@ impl Pipeline {
         if text.is_empty() {
             return Outcome::new(Status::Empty);
         }
-        if let (Some(confidence), Some(minimum)) = (result.confidence, threshold) {
+        let effective_threshold = if min_confidence.is_finite() {
+            (min_confidence > 0.0).then(|| f64::from(min_confidence))
+        } else {
+            threshold
+        };
+        if let (Some(confidence), Some(minimum)) = (result.confidence, effective_threshold) {
             if !confidence.is_finite() || confidence < minimum {
                 return Outcome::new(Status::LowConfidence);
             }
@@ -216,6 +310,30 @@ impl Pipeline {
         Outcome {
             chars: text.chars().count(),
             ..Outcome::new(Status::Copied)
+        }
+    }
+}
+
+pub fn validate_captured_image(image: &CapturedImage) -> Result<(), Failure> {
+    match image {
+        CapturedImage::Png(bytes) => validate_png(bytes).map_err(|_| Failure::InvalidPng),
+        CapturedImage::Rgba {
+            width,
+            height,
+            pixels,
+        } => {
+            if *width == 0 || *height == 0 || *width > MAX_DIMENSION || *height > MAX_DIMENSION {
+                return Err(Failure::InvalidPng);
+            }
+            let total_pixels = u64::from(*width) * u64::from(*height);
+            if total_pixels > MAX_PIXELS {
+                return Err(Failure::InvalidPng);
+            }
+            let expected_bytes = total_pixels.checked_mul(4).ok_or(Failure::InvalidPng)?;
+            if u64::try_from(pixels.len()).ok() != Some(expected_bytes) {
+                return Err(Failure::InvalidPng);
+            }
+            Ok(())
         }
     }
 }
@@ -289,15 +407,15 @@ mod tests {
         assert!(validate_png(&truncated).is_err());
     }
     struct Capture {
-        bytes: Vec<u8>,
+        image: CapturedImage,
         count: Arc<AtomicUsize>,
         error: Option<CaptureError>,
     }
     #[async_trait]
     impl CaptureDevice for Capture {
-        async fn capture(&self) -> Result<Vec<u8>, CaptureError> {
+        async fn capture(&self) -> Result<CapturedImage, CaptureError> {
             self.count.fetch_add(1, Ordering::SeqCst);
-            self.error.map_or_else(|| Ok(self.bytes.clone()), Err)
+            self.error.map_or_else(|| Ok(self.image.clone()), Err)
         }
     }
     struct Engine {
@@ -308,7 +426,7 @@ mod tests {
         panic: bool,
     }
     impl OcrEngine for Engine {
-        fn recognize(&self, _: &[u8], _: &str) -> Result<OcrResult, Failure> {
+        fn recognize(&self, _: &CapturedImage, _: &RecognizeOptions) -> Result<OcrResult, Failure> {
             self.count.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(self.delay);
             assert!(!self.panic, "synthetic engine panic");
@@ -349,7 +467,7 @@ mod tests {
         (
             Pipeline::new(
                 Arc::new(Capture {
-                    bytes: png(),
+                    image: CapturedImage::from_png(png()),
                     count: captures.clone(),
                     error: None,
                 }),
@@ -400,7 +518,7 @@ mod tests {
     async fn malformed_capture_never_reaches_engine() {
         let (mut p, _, _, engines) = fixture("text", None, false);
         p.capture = Arc::new(Capture {
-            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            image: CapturedImage::from_png(b"\x89PNG\r\n\x1a\n".to_vec()),
             count: Arc::default(),
             error: None,
         });
@@ -419,7 +537,7 @@ mod tests {
         ] {
             let (mut p, _, _, engines) = fixture("text", None, false);
             p.capture = Arc::new(Capture {
-                bytes: vec![],
+                image: CapturedImage::from_png(vec![]),
                 count: Arc::default(),
                 error: Some(error),
             });
@@ -436,13 +554,13 @@ mod tests {
     async fn hung_engine_times_out_releases_request_but_prevents_overlap() {
         let (mut p, _, captures, engines) = fixture("text", None, false);
         p.deadline = Duration::from_millis(10);
-        p.engine = Arc::new(Engine {
+        p.set_engine(Arc::new(Engine {
             text: "text",
             confidence: None,
             delay: Duration::from_millis(150),
             count: engines,
             panic: false,
-        });
+        }));
         assert_eq!(
             p.run("en".into(), false, &()).await.reason,
             Some(Failure::Timeout)
@@ -466,19 +584,109 @@ mod tests {
     }
     #[tokio::test]
     async fn engine_panic_releases_both_leases() {
-        let (mut p, _, _, engines) = fixture("text", None, false);
-        p.engine = Arc::new(Engine {
+        let (p, _, _, engines) = fixture("text", None, false);
+        p.set_engine(Arc::new(Engine {
             text: "",
             confidence: None,
             delay: Duration::ZERO,
             count: engines,
             panic: true,
-        });
+        }));
         assert_eq!(
             p.run("en".into(), false, &()).await.reason,
             Some(Failure::Engine)
         );
         assert!(!p.busy());
+    }
+    #[tokio::test]
+    async fn set_engine_replaces_failing_engine_at_runtime() {
+        struct Unsupported;
+        impl OcrEngine for Unsupported {
+            fn recognize(
+                &self,
+                _: &CapturedImage,
+                _: &RecognizeOptions,
+            ) -> Result<OcrResult, Failure> {
+                Err(Failure::Unsupported)
+            }
+        }
+        let (p, clip, _, engines) = fixture("recovered", Some(0.9), false);
+        p.set_engine(Arc::new(Unsupported));
+        let failed = p.run("en-US".into(), false, &()).await;
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.reason, Some(Failure::Unsupported));
+        assert!(clip.text.lock().unwrap().is_empty());
+
+        p.set_engine(Arc::new(Engine {
+            text: "recovered",
+            confidence: Some(0.9),
+            delay: Duration::ZERO,
+            count: engines,
+            panic: false,
+        }));
+        let ok = p.run("en-US".into(), false, &()).await;
+        assert_eq!(ok.status, Status::Copied);
+        assert_eq!(*clip.text.lock().unwrap(), "recovered");
+    }
+    #[tokio::test]
+    async fn rgba_captured_image_validates_without_png_decode_and_rejects_bad_lengths() {
+        let (mut p, clip, _, engines) = fixture("rgba-ok", Some(0.9), false);
+        p.capture = Arc::new(Capture {
+            image: CapturedImage::from_rgba(2, 2, vec![255; 16]),
+            count: Arc::default(),
+            error: None,
+        });
+        let ok = p.run("en-US".into(), false, &()).await;
+        assert_eq!(ok.status, Status::Copied);
+        assert_eq!(*clip.text.lock().unwrap(), "rgba-ok");
+        assert_eq!(engines.load(Ordering::SeqCst), 1);
+
+        p.capture = Arc::new(Capture {
+            image: CapturedImage::from_rgba(2, 2, vec![255; 12]),
+            count: Arc::default(),
+            error: None,
+        });
+        let bad = p.run("en-US".into(), false, &()).await;
+        assert_eq!(bad.status, Status::Failed);
+        assert_eq!(bad.reason, Some(Failure::InvalidPng));
+        assert_eq!(engines.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn min_confidence_option_controls_low_confidence_gating() {
+        let (p, clip, _, _) = fixture("hex-0xdeadbeef", Some(0.35), false);
+        let strict = RecognizeOptions {
+            language: "en-US".into(),
+            secondary_languages: vec![],
+            min_confidence: 0.5,
+        };
+        assert_eq!(
+            p.run_with_options(&strict, false, &()).await.status,
+            Status::LowConfidence
+        );
+        assert!(clip.text.lock().unwrap().is_empty());
+
+        let relaxed = RecognizeOptions {
+            language: "en-US".into(),
+            secondary_languages: vec![],
+            min_confidence: 0.25,
+        };
+        assert_eq!(
+            p.run_with_options(&relaxed, false, &()).await.status,
+            Status::Copied
+        );
+        assert_eq!(*clip.text.lock().unwrap(), "hex-0xdeadbeef");
+
+        let (p2, clip2, _, _) = fixture("any-conf", Some(0.05), false);
+        let disabled = RecognizeOptions {
+            language: "en-US".into(),
+            secondary_languages: vec![],
+            min_confidence: 0.0,
+        };
+        assert_eq!(
+            p2.run_with_options(&disabled, false, &()).await.status,
+            Status::Copied
+        );
+        assert_eq!(*clip2.text.lock().unwrap(), "any-conf");
     }
     #[test]
     fn guard_releases_on_panic_and_rejects_second_acquire() {

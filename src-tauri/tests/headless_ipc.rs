@@ -1,18 +1,19 @@
-#![cfg(unix)]
-//! Real private sockets + CLI client + injected capture/engine/clipboard. No
-//! desktop, permissions, live screenshots or network required.
+#![cfg(any(unix, windows))]
+//! Real private IPC transport (Unix socket or Windows named pipe), CLI client,
+//! and injected capture/engine/clipboard. No desktop, permissions, live
+//! screenshots, or network required.
 use async_trait::async_trait;
 use clipocr::{core::*, ipc};
 use std::sync::{mpsc, Arc, Mutex};
 struct Capture;
 #[async_trait]
 impl CaptureDevice for Capture {
-    async fn capture(&self) -> Result<Vec<u8>, CaptureError> {
+    async fn capture(&self) -> Result<CapturedImage, CaptureError> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(8, 8)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
-        Ok(png.into_inner())
+        Ok(CapturedImage::from_png(png.into_inner()))
     }
 }
 struct Engine {
@@ -21,7 +22,7 @@ struct Engine {
     text: &'static str,
 }
 impl OcrEngine for Engine {
-    fn recognize(&self, _: &[u8], _: &str) -> Result<OcrResult, Failure> {
+    fn recognize(&self, _: &CapturedImage, _: &RecognizeOptions) -> Result<OcrResult, Failure> {
         self.started.notify_one();
         self.release.lock().unwrap().recv().unwrap();
         Ok(OcrResult {
@@ -47,7 +48,18 @@ struct Handler(Arc<Pipeline>);
 #[async_trait]
 impl ipc::RequestHandler for Handler {
     async fn capture(&self) -> Outcome {
-        self.0.run("en-US".into(), false, &()).await
+        let options = RecognizeOptions::new("en-US");
+        self.0.run_with_options(&options, false, &()).await
+    }
+}
+fn run_client(path: &std::path::Path) -> Outcome {
+    #[cfg(unix)]
+    {
+        ipc::client(path)
+    }
+    #[cfg(windows)]
+    {
+        ipc::named_client(path)
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -58,7 +70,6 @@ async fn simultaneous_cli_requests_report_real_terminal_clipboard_outcome() {
         ("synthetic text", true, Status::Failed),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let listener = ipc::bind(root.path()).unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release) = mpsc::channel();
         let clip = Arc::new(Clip {
@@ -74,14 +85,21 @@ async fn simultaneous_cli_requests_report_real_terminal_clipboard_outcome() {
             }),
             clip.clone(),
         ));
-        let server = tokio::spawn(ipc::serve(listener, Arc::new(Handler(pipeline))));
+        let handler = Arc::new(Handler(pipeline));
+        #[cfg(unix)]
+        let server = {
+            let listener = ipc::bind(root.path()).unwrap();
+            tokio::spawn(ipc::serve(listener, handler))
+        };
+        #[cfg(windows)]
+        ipc::spawn_server(root.path().to_owned(), handler).unwrap();
         let path = root.path().to_owned();
-        let first = tokio::task::spawn_blocking(move || ipc::client(&path));
-        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        let first = tokio::task::spawn_blocking(move || run_client(&path));
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
             .await
             .unwrap();
         let path = root.path().to_owned();
-        let second = tokio::task::spawn_blocking(move || ipc::client(&path))
+        let second = tokio::task::spawn_blocking(move || run_client(&path))
             .await
             .unwrap();
         assert_eq!(second.status, Status::InProgress);
@@ -97,7 +115,10 @@ async fn simultaneous_cli_requests_report_real_terminal_clipboard_outcome() {
             assert_eq!(result.reason, Some(Failure::Clipboard));
             assert_ne!(result.exit_code(), 0);
         }
-        server.abort();
-        let _ = server.await;
+        #[cfg(unix)]
+        {
+            server.abort();
+            let _ = server.await;
+        }
     }
 }

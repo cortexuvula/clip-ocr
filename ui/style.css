@@ -1,12 +1,16 @@
 [hidden] { display: none !important; }
 :root { font: 14px -apple-system, BlinkMacSystemFont, sans-serif; color-scheme: light dark; }
 body { margin: 0; } main { padding: 24px; max-width: 660px; } h1 { font-size: 24px; margin-top: 0; } small { font-size: 13px; opacity: .65; }
-p { line-height: 1.5; } label { display: block; margin: 15px 0; } input:not([type=checkbox]), select { display: block; box-sizing: border-box; width: 100%; padding: 8px; margin-top: 5px; font: inherit; }
+p { line-height: 1.5; } label, .field { display: block; margin: 15px 0; } .field label { margin: 0; } input:not([type=checkbox]):not([type=range]), select { display: block; box-sizing: border-box; width: 100%; padding: 8px; margin-top: 5px; font: inherit; }
+.hotkey-row { display: flex; align-items: stretch; gap: 8px; margin-top: 5px; } .hotkey-row input { margin-top: 0; flex: 1; min-width: 0; } .hotkey-row button { white-space: nowrap; }
+.range-row { display: block; margin-top: 6px; } input[type=range] { width: 100%; margin: 0; }
+.hint { display: block; font-size: 12px; opacity: .75; margin-top: 4px; line-height: 1.4; }
 .check { display: flex; align-items: center; gap: 8px; } button { font: inherit; padding: 8px 16px; cursor: pointer; } button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #588bff; }
 footer { font-size: 12px; opacity: .75; line-height: 1.45; } #status { min-height: 24px; font-weight: 600; margin: 0; }
-#updates h2 { font-size: 16px; margin: 20px 0 8px; } #updates p { margin: 8px 0; } .disclosure { font-size: 12px; opacity: .75; line-height: 1.45; }
+#updates h2, #diagnostics h2 { font-size: 16px; margin: 20px 0 8px; } #updates p { margin: 8px 0; } .disclosure { font-size: 12px; opacity: .75; line-height: 1.45; }
 #update-status { min-height: 21px; }
 #updates button + button { margin-left: 8px; }
+.diag-list { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 12px; opacity: .85; } .diag-list dt { font-weight: 600; } .diag-list dd { margin: 0; }
 /* The commit action follows its content: one save row at the end of the
    form with the feedback element adjacent. No sticky bar — it would cover
    the disclosure and shrink an already short viewport. */
@@ -16,5 +20,6 @@ footer { font-size: 12px; opacity: .75; line-height: 1.45; } #status { min-heigh
    reachable. */
 html, body { height: 100%; } main#settings { overflow-y: auto; box-sizing: border-box; height: 100vh; padding-bottom: 48px; }
 #status.ok { color: #1a7f37; } #status.err { color: #c0392b; }
-body.pill { background: #141418; color: #fff; } #progress { height: 44px; display: grid; place-items: center; font-weight: 500; }
+@media (prefers-color-scheme: dark) { #status.ok { color: #3fb950; } #status.err { color: #ff6b6b; } }
+body.pill { background: #141418; color: #fff; } #progress { height: 44px; display: grid; place-items: center; font-weight: 500; padding: 0 12px; text-align: center; }
 .sample { background: white; color: black; padding: 24px; font-size: 32px; margin: 20px 0; }

@@ -1,8 +1,9 @@
+pub use crate::core::CaptureError;
 #[cfg(target_os = "macos")]
 use crate::core::InFlightGuard;
 #[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 use crate::core::MAX_BYTES;
-use crate::core::{CaptureDevice, CaptureError, Failure};
+use crate::core::{CaptureDevice, CapturedImage, Failure};
 use async_trait::async_trait;
 #[cfg(target_os = "macos")]
 use std::sync::{atomic::AtomicBool, Arc};
@@ -83,7 +84,7 @@ impl PlatformCapture {
 }
 #[async_trait]
 impl CaptureDevice for PlatformCapture {
-    async fn capture(&self) -> Result<Vec<u8>, CaptureError> {
+    async fn capture(&self) -> Result<CapturedImage, CaptureError> {
         #[cfg(target_os = "macos")]
         {
             // Check EACH time. Without TCC, screencapture can return wallpaper!
@@ -93,7 +94,7 @@ impl CaptureDevice for PlatformCapture {
             let lease = InFlightGuard::acquire(&self.live)
                 .ok_or(CaptureError::Failed(Failure::Unavailable))?;
             let root = self.root.clone();
-            tokio::task::spawn_blocking(move || {
+            let bytes = tokio::task::spawn_blocking(move || {
                 let _lease = lease;
                 let dir = crate::storage::capture_dir(&root).map_err(CaptureError::Failed)?;
                 capture_with_command(&dir, CAPTURE_DEADLINE, |path| {
@@ -103,33 +104,20 @@ impl CaptureDevice for PlatformCapture {
                 })
             })
             .await
-            .map_err(|_| CaptureError::Failed(Failure::Capture))?
+            .map_err(|_| CaptureError::Failed(Failure::Capture))??;
+            Ok(CapturedImage::Png(bytes))
         }
         #[cfg(target_os = "linux")]
         {
-            tokio::task::spawn_blocking(|| {
-                capture_via_pipe(CAPTURE_DEADLINE, || {
-                    // slurp prints the selected region as "x,y WxH" on stdout.
-                    // grim -g captures exactly that region; "-" makes it write
-                    // the PNG to stdout, so no capture file ever exists.
-                    let geometry = slurp_geometry()?;
-                    let mut cmd = std::process::Command::new("grim");
-                    cmd.args(["-g", &geometry, "-t", "png", "-"]);
-                    Ok::<std::process::Command, CaptureError>(cmd)
-                })
-            })
-            .await
-            .map_err(|_| CaptureError::Failed(Failure::Capture))?
+            let bytes = tokio::task::spawn_blocking(capture_linux_png)
+                .await
+                .map_err(|_| CaptureError::Failed(Failure::Capture))??;
+            Ok(CapturedImage::Png(bytes))
         }
         #[cfg(target_os = "windows")]
         {
-            #[cfg(target_os = "windows")]
             use std::sync::mpsc;
-            #[cfg(target_os = "windows")]
-            use windows::Win32::Foundation::POINT;
-            #[cfg(target_os = "windows")]
-            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
-            #[cfg(target_os = "windows")]
+            use windows::Win32::Graphics::Dwm::DwmFlush;
             use windows_capture::{
                 capture::GraphicsCaptureApiHandler,
                 frame::Frame,
@@ -142,64 +130,46 @@ impl CaptureDevice for PlatformCapture {
             };
 
             // Region selection (Snipping-Tool style crosshair overlay, see
-            // overlay_windows.rs) replaces the WinRT window picker. The
-            // overlay pumps messages; spawn_blocking gives us a thread.
+            // overlay_windows.rs) returns the validated HMONITOR, monitor-local
+            // crop rect, and whether WDA_EXCLUDEFROMCAPTURE succeeded.
             tokio::task::spawn_blocking(move || {
                 let selector = crate::overlay_windows::Win32RegionSelector;
-                let selection = match selector.select_region() {
-                    Ok(Some(rect)) => rect,
+                let selected = match selector.select_region_on_monitor()? {
+                    Some(region) => region,
                     // Esc / right-click / click without drag.
-                    Ok(None) => return Err(CaptureError::Cancelled),
-                    Err(Failure::Timeout) => return Err(CaptureError::Failed(Failure::Timeout)),
-                    Err(e) => return Err(CaptureError::Failed(e)),
+                    None => return Err(CaptureError::Cancelled),
                 };
-                // Map the desktop-coord selection to its origin monitor and
-                // a monitor-LOCAL crop rect (rejects cross-monitor spill).
-                let monitors =
-                    crate::overlay_windows::enumerate_monitors().map_err(CaptureError::Failed)?;
-                let rects: Vec<crate::geometry::CaptureRect> =
-                    monitors.iter().map(|(_, r)| *r).collect();
-                let local = crate::geometry::monitor_local_crop(&rects, selection)
-                    .ok_or(CaptureError::Failed(Failure::Capture))?
-                    .1;
-                // The monitor that owns the selection origin.
-                let hmon = unsafe {
-                    MonitorFromPoint(
-                        POINT {
-                            x: selection.x,
-                            y: selection.y,
-                        },
-                        MONITOR_DEFAULTTONULL,
-                    )
-                };
+                let hmon = selected.monitor;
+                let local = selected.local;
                 if hmon.is_invalid() {
                     return Err(CaptureError::Failed(Failure::Capture));
                 }
-                let item = Monitor::from_raw_hmonitor(hmon.0);
-                let (tx, rx) = mpsc::channel::<Result<(u32, u32, Vec<u8>), Failure>>();
-                let settings = Settings::new(
-                    item,
-                    CursorCaptureSettings::Default,
-                    DrawBorderSettings::Default,
-                    SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Default,
-                    DirtyRegionSettings::Default,
-                    ColorFormat::Rgba8,
-                    tx,
-                );
-                // `start` (blocking) takes control of this spawn_blocking
-                // thread until the handler stops after the first frame; the
-                // handler sends the RGBA frame through the channel.
+                if selected.excluded_from_capture {
+                    // Overlay windows were hidden from capture via
+                    // WDA_EXCLUDEFROMCAPTURE; flush one DWM composition pass
+                    // instead of paying the fixed 250 ms grace sleep.
+                    // SAFETY: DwmFlush takes no pointers and synchronizes with DWM.
+                    unsafe {
+                        let _ = DwmFlush();
+                    }
+                } else {
+                    std::thread::sleep(OVERLAY_HIDE_GRACE);
+                }
+
+                // Free-threaded WGC runs on its own thread so `collect_first_frame`
+                // enforces `CAPTURE_DEADLINE` and stops stalled sessions cleanly.
                 struct FirstFrame {
-                    tx: mpsc::Sender<Result<(u32, u32, Vec<u8>), Failure>>,
+                    tx: mpsc::Sender<FrameMessage>,
+                    local: crate::geometry::CaptureRect,
                 }
                 impl GraphicsCaptureApiHandler for FirstFrame {
-                    type Flags = mpsc::Sender<Result<(u32, u32, Vec<u8>), Failure>>;
+                    type Flags = (mpsc::Sender<FrameMessage>, crate::geometry::CaptureRect);
                     type Error = Box<dyn std::error::Error + Send + Sync>;
                     fn new(
                         ctx: windows_capture::capture::Context<Self::Flags>,
                     ) -> Result<Self, Self::Error> {
-                        Ok(FirstFrame { tx: ctx.flags })
+                        let (tx, local) = ctx.flags;
+                        Ok(FirstFrame { tx, local })
                     }
                     fn on_frame_arrived(
                         &mut self,
@@ -209,31 +179,66 @@ impl CaptureDevice for PlatformCapture {
                         let buffer = frame.buffer()?;
                         let width = buffer.width();
                         let height = buffer.height();
+                        // Guard via pure preflight BEFORE touching/copying pixels.
+                        if !crate::geometry::region_preflight(width, height, self.local) {
+                            let _ = self.tx.send(Err(Failure::Capture));
+                            capture_control.stop();
+                            return Ok(());
+                        }
                         let mut scratch = Vec::new();
-                        let pixels = buffer.as_nopadding_buffer(&mut scratch).to_vec();
-                        let _ = self.tx.send(Ok((width, height, pixels)));
+                        let nopad = buffer.as_nopadding_buffer(&mut scratch);
+                        let result =
+                            crate::geometry::crop_rgba_opaque(width, height, nopad, self.local)
+                                .map(|pixels| (self.local.width, self.local.height, pixels))
+                                .ok_or(Failure::Capture);
+                        let _ = self.tx.send(result);
                         capture_control.stop();
                         Ok(())
                     }
-                }
-                let _ = FirstFrame::start(settings);
-                match rx.recv_timeout(CAPTURE_DEADLINE) {
-                    Ok(Ok((w, h, rgba))) => {
-                        // Whole-monitor frame; guard via the pure preflight
-                        // (8K-compatible frame ceiling; the SELECTION is
-                        // what MAX_PIXELS bounds) before the allocation,
-                        // then crop the selected region.
-                        if !crate::geometry::region_preflight(w, h, local) {
-                            return Err(CaptureError::Failed(Failure::Capture));
-                        }
-                        let img = image::RgbaImage::from_raw(w, h, rgba)
-                            .ok_or(CaptureError::Failed(Failure::Capture))?;
-                        crate::geometry::capture_screen_region_png(&img, local)
-                            .map_err(CaptureError::Failed)
+                    fn on_closed(&mut self) -> Result<(), Self::Error> {
+                        let _ = self.tx.send(Err(Failure::Capture));
+                        Ok(())
                     }
-                    Ok(Err(_)) => Err(CaptureError::Failed(Failure::Capture)),
-                    Err(_) => Err(CaptureError::Failed(Failure::Timeout)),
                 }
+
+                let make_settings =
+                    |cursor: CursorCaptureSettings,
+                     border: DrawBorderSettings,
+                     tx: mpsc::Sender<FrameMessage>| {
+                        Settings::new(
+                            Monitor::from_raw_hmonitor(hmon.0),
+                            cursor,
+                            border,
+                            SecondaryWindowSettings::Default,
+                            MinimumUpdateIntervalSettings::Default,
+                            DirtyRegionSettings::Default,
+                            ColorFormat::Rgba8,
+                            (tx, local),
+                        )
+                    };
+                // Hide cursor & yellow capture border when supported; fall back
+                // to Default on older Windows builds that reject WithoutBorder.
+                let (tx, rx) = mpsc::channel::<FrameMessage>();
+                let (rx, control) = match FirstFrame::start_free_threaded(make_settings(
+                    CursorCaptureSettings::WithoutCursor,
+                    DrawBorderSettings::WithoutBorder,
+                    tx,
+                )) {
+                    Ok(control) => (rx, control),
+                    Err(_) => {
+                        let (tx_fb, rx_fb) = mpsc::channel::<FrameMessage>();
+                        let control = FirstFrame::start_free_threaded(make_settings(
+                            CursorCaptureSettings::Default,
+                            DrawBorderSettings::Default,
+                            tx_fb,
+                        ))
+                        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+                        (rx_fb, control)
+                    }
+                };
+                collect_first_frame(rx, CAPTURE_DEADLINE, local, move || {
+                    let _ = control.stop();
+                })
             })
             .await
             .map_err(|_| CaptureError::Failed(Failure::Capture))?
@@ -245,53 +250,480 @@ impl CaptureDevice for PlatformCapture {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+type CapturedFrame = (u32, u32, Vec<u8>);
+#[cfg(any(target_os = "windows", test))]
+type FrameMessage = Result<CapturedFrame, Failure>;
+
+#[cfg(any(target_os = "windows", test))]
+const STOP_DETACH_WINDOW: Duration = Duration::from_millis(500);
+
+/// Map the result of waiting on the WGC frame channel, distinguishing
+/// immediate capture/callback errors (`Disconnected` / `Ok(Err)`) from a real
+/// `CAPTURE_DEADLINE` expiry (`Timeout`).
+#[cfg(any(target_os = "windows", test))]
+fn map_frame_recv(
+    recv: Result<FrameMessage, std::sync::mpsc::RecvTimeoutError>,
+) -> Result<CapturedFrame, CaptureError> {
+    match recv {
+        Ok(Ok(frame)) => Ok(frame),
+        Ok(Err(e)) => Err(CaptureError::Failed(e)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(CaptureError::Failed(Failure::Capture))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(CaptureError::Failed(Failure::Timeout))
+        }
+    }
+}
+
+/// Wait for the first cropped RGBA frame on `rx` within `deadline`, stopping
+/// the capture session via `stop` (off-thread with a bounded detach window on
+/// timeout so a wedged session cannot pin `Pipeline::in_flight`).
+#[cfg(any(target_os = "windows", test))]
+fn collect_first_frame(
+    rx: std::sync::mpsc::Receiver<FrameMessage>,
+    deadline: Duration,
+    expected: crate::geometry::CaptureRect,
+    stop: impl FnOnce() + Send + 'static,
+) -> Result<CapturedImage, CaptureError> {
+    let raw = rx.recv_timeout(deadline);
+    if matches!(raw, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        let stopper = std::thread::spawn(stop);
+        let stopped_at = std::time::Instant::now();
+        while !stopper.is_finished() && stopped_at.elapsed() < STOP_DETACH_WINDOW {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if stopper.is_finished() {
+            let _ = stopper.join();
+        }
+    } else {
+        stop();
+    }
+    let (w, h, pixels) = map_frame_recv(raw)?;
+    if w != expected.width
+        || h != expected.height
+        || w == 0
+        || h == 0
+        || w > crate::core::MAX_DIMENSION
+        || h > crate::core::MAX_DIMENSION
+        || u64::from(w) * u64::from(h) > crate::core::MAX_PIXELS
+        || pixels.len() != (w as usize) * (h as usize) * 4
+    {
+        return Err(CaptureError::Failed(Failure::Capture));
+    }
+    Ok(CapturedImage::Rgba {
+        width: w,
+        height: h,
+        pixels,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", test))]
+enum LinuxBackend {
+    /// Wayland: try fast zero-file wlroots (`slurp` + `grim`), falling back to
+    /// `xdg-desktop-portal` Screenshot on GNOME Mutter / KDE KWin.
+    WlrootsThenPortal,
+    /// X11 (`WAYLAND_DISPLAY` unset): `maim -s` over `capture_via_pipe`.
+    X11Maim,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_backend(
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+) -> Option<LinuxBackend> {
+    if wayland_display.is_some_and(|v| !v.trim().is_empty()) {
+        Some(LinuxBackend::WlrootsThenPortal)
+    } else if x11_display.is_some_and(|v| !v.trim().is_empty()) {
+        Some(LinuxBackend::X11Maim)
+    } else {
+        None
+    }
+}
+
+/// Classify `maim -s` non-zero exits: Esc / right-click cancellation reports
+/// `CaptureError::Cancelled`; missing binary, display errors, or signal death
+/// report `CaptureError::Failed(Failure::Capture)`.
+#[cfg(any(target_os = "linux", test))]
+fn classify_maim_error(exit_code: Option<i32>, stderr: &str) -> CaptureError {
+    let lower = stderr.to_ascii_lowercase();
+    let cancelled = exit_code == Some(1)
+        && (lower.contains("selection was cancelled")
+            || lower.contains("selection was canceled")
+            || lower.contains("failed to detect a selection"));
+    if cancelled {
+        CaptureError::Cancelled
+    } else {
+        CaptureError::Failed(Failure::Capture)
+    }
+}
+
+/// Decode a `file://` URI returned by `org.freedesktop.portal.Screenshot` into
+/// an absolute local filesystem path, rejecting non-`file` schemes, non-local
+/// hosts, malformed percent-escapes, and NUL bytes.
+#[cfg(any(target_os = "linux", test))]
+fn parse_file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_encoded = if let Some(after_local) = rest.strip_prefix("localhost/") {
+        format!("/{after_local}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        // Non-local hostname or relative path.
+        return None;
+    };
+    let bytes = path_encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    decoded.starts_with('/').then(|| PathBuf::from(decoded))
+}
+
+/// Single-connection `org.freedesktop.portal.Screenshot` client via PyGObject
+/// (`gi.repository.Gio` + `GLib`). Opens ONE session D-Bus connection,
+/// subscribes to the predicted unicast `Request.Response` path BEFORE calling
+/// `Screenshot` (and also subscribes to the returned path if it differs), then
+/// prints one structured line (`OK <uri>`, `CANCEL`, `TIMEOUT`, or `ERR`).
+#[cfg(any(target_os = "linux", test))]
+const PORTAL_SCREENSHOT_PY: &str = r#"import sys
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+token = sys.argv[1]
+timeout_ms = max(1, int(sys.argv[2]))
+conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+sender = conn.get_unique_name().lstrip(":").replace(".", "_")
+expected_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+loop = GLib.MainLoop()
+state = {"done": False, "line": "ERR", "subs": []}
+
+def finish(line):
+    if state["done"]:
+        return
+    state["done"] = True
+    state["line"] = line
+    if loop.is_running():
+        loop.quit()
+
+def on_response(_conn, _sender, _path, _iface, _signal, params, *_extra):
+    code, results = params.unpack()
+    if code == 1:
+        finish("CANCEL")
+    elif code == 0 and isinstance(results, dict):
+        uri = results.get("uri")
+        if isinstance(uri, str) and "\n" not in uri and "\r" not in uri:
+            finish("OK " + uri)
+        else:
+            finish("ERR")
+    else:
+        finish("ERR")
+
+def subscribe(path):
+    sub_id = conn.signal_subscribe(
+        "org.freedesktop.portal.Desktop",
+        "org.freedesktop.portal.Request",
+        "Response",
+        path,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_response,
+        None,
+    )
+    state["subs"].append(sub_id)
+
+subscribe(expected_path)
+try:
+    res = conn.call_sync(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Screenshot",
+        "Screenshot",
+        GLib.Variant(
+            "(sa{sv})",
+            (
+                "",
+                {
+                    "handle_token": GLib.Variant("s", token),
+                    "interactive": GLib.Variant("b", True),
+                },
+            ),
+        ),
+        GLib.VariantType("(o)"),
+        Gio.DBusCallFlags.NONE,
+        10000,
+        None,
+    )
+    actual_path = res.unpack()[0]
+    if actual_path and actual_path != expected_path:
+        subscribe(actual_path)
+except Exception:
+    finish("ERR")
+
+if not state["done"]:
+    GLib.timeout_add(timeout_ms, lambda: (finish("TIMEOUT"), False)[1])
+    loop.run()
+
+for sub_id in state["subs"]:
+    conn.signal_unsubscribe(sub_id)
+
+sys.stdout.write(state["line"] + "\n")
+sys.stdout.flush()
+"#;
+
+/// Parse the structured stdout emitted by [`PORTAL_SCREENSHOT_PY`]
+/// (`OK <file://...>`, `CANCEL`, `TIMEOUT`, or `ERR`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_portal_response(stdout: &str) -> Result<PathBuf, CaptureError> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line == "CANCEL" {
+        return Err(CaptureError::Cancelled);
+    }
+    if line == "TIMEOUT" {
+        return Err(CaptureError::Failed(Failure::Timeout));
+    }
+    if let Some(uri) = line.strip_prefix("OK ") {
+        return parse_file_uri(uri.trim()).ok_or(CaptureError::Failed(Failure::Capture));
+    }
+    Err(CaptureError::Failed(Failure::Capture))
+}
+
+#[cfg(target_os = "linux")]
+fn capture_linux_png() -> Result<Vec<u8>, CaptureError> {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    match select_linux_backend(wayland.as_deref(), x11.as_deref()) {
+        Some(LinuxBackend::WlrootsThenPortal) => {
+            match capture_via_pipe(CAPTURE_DEADLINE, || {
+                // slurp prints the selected region as "x,y WxH" on stdout.
+                // grim -g captures exactly that region; "-" makes it write
+                // the PNG to stdout, so no capture file ever exists.
+                let geometry = slurp_geometry()?;
+                let mut cmd = std::process::Command::new("grim");
+                cmd.args(["-g", &geometry, "-t", "png", "-"]);
+                Ok::<std::process::Command, CaptureError>(cmd)
+            }) {
+                Ok(bytes) => Ok(bytes),
+                // Do not show a second picker if the user explicitly cancelled
+                // or timed out, or if grim produced malformed PNG bytes.
+                Err(CaptureError::Cancelled) => Err(CaptureError::Cancelled),
+                Err(CaptureError::Failed(Failure::Timeout)) => {
+                    Err(CaptureError::Failed(Failure::Timeout))
+                }
+                Err(CaptureError::Failed(Failure::InvalidPng)) => {
+                    Err(CaptureError::Failed(Failure::InvalidPng))
+                }
+                // Missing slurp/grim or non-wlroots Wayland compositor (GNOME
+                // Mutter / KDE KWin): fall back to xdg-desktop-portal.
+                Err(_) => capture_via_portal(OVERLAY_SELECT_TIMEOUT),
+            }
+        }
+        Some(LinuxBackend::X11Maim) => capture_via_pipe_with_classifier(
+            OVERLAY_SELECT_TIMEOUT,
+            || {
+                let mut cmd = std::process::Command::new("maim");
+                cmd.args(["-s", "-u", "-f", "png"]);
+                Ok(cmd)
+            },
+            classify_maim_error,
+        ),
+        None => Err(CaptureError::Failed(Failure::Capture)),
+    }
+}
+
+/// Interactive Wayland screenshot via `org.freedesktop.portal.Screenshot`
+/// driven over a single persistent session D-Bus connection (`python3 -B` +
+/// `gi.repository.Gio`/`GLib`, zero new crate dependencies). Subscribes to the
+/// unicast `Request.Response` signal on the same connection BEFORE invoking
+/// `Screenshot`, bounds waits by `deadline`, and immediately unlinks the
+/// returned temp file.
+#[cfg(target_os = "linux")]
+fn capture_via_portal(deadline: Duration) -> Result<Vec<u8>, CaptureError> {
+    use std::{
+        fs::OpenOptions,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        process::{Command, Stdio},
+        thread,
+        time::Instant,
+    };
+
+    let token = format!("clipocr_{}", uuid::Uuid::new_v4().simple());
+    let timeout_ms = deadline
+        .as_millis()
+        .clamp(1, u128::from(u32::MAX))
+        .to_string();
+    let mut child = ChildGuard(
+        Command::new("python3")
+            .args(["-B", "-c", PORTAL_SCREENSHOT_PY, &token, &timeout_ms])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| CaptureError::Failed(Failure::Capture))?,
+    );
+    let start = Instant::now();
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break status,
+            Err(_) => return Err(CaptureError::Failed(Failure::Capture)),
+            Ok(None) if start.elapsed() >= deadline => {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                return Err(CaptureError::Failed(Failure::Timeout));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let mut stdout_buf = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .ok_or(CaptureError::Failed(Failure::Capture))?
+        .take(4096)
+        .read_to_end(&mut stdout_buf)
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    drop(child);
+    if !status.success() {
+        return Err(CaptureError::Failed(Failure::Capture));
+    }
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    let path = parse_portal_response(&stdout)?;
+    let cleanup = crate::storage::RemoveOnDrop(path.clone());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() > MAX_BYTES as u64
+    {
+        return Err(CaptureError::Failed(Failure::Capture));
+    }
+    let mut bytes = Vec::new();
+    let read_result = file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes);
+    // Unlink immediately after reading (even if read failed).
+    cleanup.remove().map_err(CaptureError::Failed)?;
+    read_result.map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(CaptureError::Failed(Failure::Capture));
+    }
+    if !crate::geometry::is_png(&bytes) {
+        return Err(CaptureError::Failed(Failure::InvalidPng));
+    }
+    Ok(bytes)
+}
+
+/// Classify `slurp`'s exit status and outputs: user abort (exit 1 with
+/// `"selection cancelled"` on stderr, or exit 0 with empty/zero-size selection)
+/// maps to [`CaptureError::Cancelled`]; X11/compositor/runtime errors or signal
+/// termination map to [`CaptureError::Failed`] (`Failure::Capture`).
+#[cfg(any(target_os = "linux", test))]
+fn classify_slurp_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String, CaptureError> {
+    if exit_code != Some(0) {
+        let cancelled =
+            exit_code == Some(1) && stderr.to_ascii_lowercase().contains("selection cancelled");
+        return if cancelled {
+            Err(CaptureError::Cancelled)
+        } else {
+            Err(CaptureError::Failed(Failure::Capture))
+        };
+    }
+    let geometry = stdout.trim();
+    if geometry.is_empty() {
+        return Err(CaptureError::Cancelled);
+    }
+    let Some(rect) = crate::geometry::parse_slurp_geometry(geometry) else {
+        return Err(CaptureError::Cancelled);
+    };
+    // Re-serialize through the canonical formatter so grim receives exactly the
+    // grammar it accepts, regardless of slurp's output quirks.
+    Ok(crate::geometry::slurp_geometry_string(rect))
+}
+
 /// Run `slurp` for interactive region selection on Wayland (wlroots). Prints
 /// the selected geometry as `x,y WxH` used by `grim -g`. A cancelled or empty
 /// selection maps to [`CaptureError::Cancelled`]; a slurp that is not present
 /// or exits abnormally maps to [`CaptureError::Failed`].
 #[cfg(target_os = "linux")]
 fn slurp_geometry() -> Result<String, CaptureError> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("slurp")
-        .args(["-f", "%x,%y %wx%h"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    let mut child = ChildGuard(
+        Command::new("slurp")
+            .args(["-f", "%x,%y %wx%h"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| CaptureError::Failed(Failure::Capture))?,
+    );
     let start = std::time::Instant::now();
     // slurp is interactive; wait for it to finish but bound the wait.
     let status = loop {
-        match child.try_wait() {
+        match child.0.try_wait() {
             Ok(Some(status)) => break status,
             Err(_) => return Err(CaptureError::Failed(Failure::Capture)),
             Ok(None) if start.elapsed() >= OVERLAY_SELECT_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.0.kill();
+                let _ = child.0.wait();
                 return Err(CaptureError::Failed(Failure::Timeout));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    let mut out = String::new();
-    use std::io::Read;
+    let mut stdout_buf = Vec::new();
     child
+        .0
         .stdout
         .take()
         .ok_or(CaptureError::Failed(Failure::Capture))?
-        .read_to_string(&mut out)
+        .take(4096)
+        .read_to_end(&mut stdout_buf)
         .map_err(|_| CaptureError::Failed(Failure::Capture))?;
-    if !status.success() {
-        return Err(CaptureError::Cancelled);
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.0.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
     }
-    let geometry = out.trim().to_owned();
-    if geometry.is_empty() || crate::geometry::parse_slurp_geometry(&geometry).is_none() {
-        return Err(CaptureError::Cancelled);
-    }
-    // Re-serialize through the canonical formatter so grim receives exactly the
-    // grammar it accepts, regardless of slurp's output quirks.
-    let rect = crate::geometry::parse_slurp_geometry(&geometry).expect("checked above");
-    Ok(crate::geometry::slurp_geometry_string(rect))
+    drop(child);
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    let stderr = String::from_utf8_lossy(&stderr_buf);
+    classify_slurp_output(status.code(), &stdout, &stderr)
 }
 
 /// Synchronous child ownership is deliberate: Drop kills AND reaps before file
@@ -368,6 +800,12 @@ fn capture_with_command(
     drop(child);
     if !status.success() {
         cleanup.remove().map_err(CaptureError::Failed)?;
+        // Signal-killed child (SIGKILL/SIGSEGV/SIGTERM -> code() == None) is a
+        // capture failure; normal non-zero exit from interactive screencapture
+        // indicates user cancellation.
+        if status.code().is_none() {
+            return Err(CaptureError::Failed(Failure::Capture));
+        }
         return Err(CaptureError::Cancelled);
     }
     let file = match OpenOptions::new()
@@ -420,11 +858,12 @@ fn capture_with_command(
 #[cfg(unix)]
 const READER_DETACH_WINDOW: Duration = Duration::from_millis(500);
 
-/// Linux capture pipeline: the child (grim) writes the PNG to stdout, so no
-/// capture file is ever created. The read is bounded to `MAX_BYTES + 1`, the
-/// whole exchange is deadline-bounded with the same kill-and-reap discipline
-/// as [`capture_with_command`] (via [`ChildGuard`]), and `validate_png` gates
-/// the bytes before they can reach the engine.
+/// Linux capture pipeline: the child (`grim` / `maim`) writes the PNG to
+/// stdout, so no capture file is ever created. The read is bounded to
+/// `MAX_BYTES + 1`, the whole exchange is deadline-bounded with the same
+/// kill-and-reap discipline as [`capture_with_command`] (via [`ChildGuard`]),
+/// and an O(1) PNG signature check rejects garbage before `Pipeline` runs the
+/// single authoritative full PNG validation.
 ///
 /// After a timeout, the reader thread is given at most
 /// [`READER_DETACH_WINDOW`] to finish on its own; a grandchild that
@@ -437,12 +876,24 @@ fn capture_via_pipe(
     deadline: Duration,
     command: impl FnOnce() -> Result<std::process::Command, CaptureError>,
 ) -> Result<Vec<u8>, CaptureError> {
+    capture_via_pipe_with_classifier(deadline, command, |_, _| {
+        CaptureError::Failed(Failure::Capture)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn capture_via_pipe_with_classifier(
+    deadline: Duration,
+    command: impl FnOnce() -> Result<std::process::Command, CaptureError>,
+    classify_error: impl FnOnce(Option<i32>, &str) -> CaptureError,
+) -> Result<Vec<u8>, CaptureError> {
     use std::{io::Read, process::Stdio, thread, time::Instant};
     let mut child = ChildGuard(
         command()?
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| CaptureError::Failed(Failure::Capture))?,
     );
@@ -515,15 +966,23 @@ fn capture_via_pipe(
             Ok(None) => thread::sleep(Duration::from_millis(10)),
         }
     };
-    drop(child);
     if !status.success() {
-        return Err(CaptureError::Cancelled);
+        let mut stderr_buf = Vec::new();
+        if let Some(stderr) = child.0.stderr.take() {
+            let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+        }
+        drop(child);
+        let stderr = String::from_utf8_lossy(&stderr_buf);
+        return Err(classify_error(status.code(), &stderr));
     }
+    drop(child);
     read_result.map_err(|_| CaptureError::Failed(Failure::Capture))?;
     if bytes.is_empty() {
-        return Err(CaptureError::Cancelled);
+        return Err(CaptureError::Failed(Failure::Capture));
     }
-    crate::core::validate_png(&bytes).map_err(|_| CaptureError::Failed(Failure::InvalidPng))?;
+    if !crate::geometry::is_png(&bytes) {
+        return Err(CaptureError::Failed(Failure::InvalidPng));
+    }
     Ok(bytes)
 }
 
@@ -789,5 +1248,283 @@ mod tests {
             result,
             Err(CaptureError::Failed(Failure::Timeout))
         ));
+    }
+
+    #[test]
+    fn piped_nonzero_exit_and_empty_stdout_fail_as_capture_not_cancelled() {
+        let nonzero = capture_via_pipe(Duration::from_secs(5), || {
+            Ok(std::process::Command::new("/usr/bin/false"))
+        });
+        assert!(matches!(
+            nonzero,
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        let empty = capture_via_pipe(Duration::from_secs(5), || {
+            Ok(std::process::Command::new("/usr/bin/true"))
+        });
+        assert!(matches!(empty, Err(CaptureError::Failed(Failure::Capture))));
+    }
+
+    #[test]
+    fn signal_killed_command_fails_as_capture_not_cancelled() {
+        let t = tempfile::tempdir().unwrap();
+        let out = capture_with_command(t.path(), Duration::from_secs(5), |_| {
+            let mut c = std::process::Command::new("/usr/bin/perl");
+            c.arg("-e").arg("kill 9, $$;");
+            Ok(c)
+        });
+        assert!(matches!(out, Err(CaptureError::Failed(Failure::Capture))));
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn piped_classifier_distinguishes_maim_cancel_from_failure() {
+        let cancelled = capture_via_pipe_with_classifier(
+            Duration::from_secs(5),
+            || {
+                let mut c = std::process::Command::new("/usr/bin/perl");
+                c.arg("-e")
+                    .arg("print STDERR \"Selection was cancelled.\\n\"; exit 1;");
+                Ok(c)
+            },
+            classify_maim_error,
+        );
+        assert!(matches!(cancelled, Err(CaptureError::Cancelled)));
+
+        let failed = capture_via_pipe_with_classifier(
+            Duration::from_secs(5),
+            || {
+                let mut c = std::process::Command::new("/usr/bin/perl");
+                c.arg("-e")
+                    .arg("print STDERR \"Failed to open display.\\n\"; exit 1;");
+                Ok(c)
+            },
+            classify_maim_error,
+        );
+        assert!(matches!(
+            failed,
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+
+    #[test]
+    fn slurp_output_classification_distinguishes_cancel_from_failures() {
+        // Valid selection canonicalizes cleanly.
+        assert_eq!(
+            classify_slurp_output(Some(0), "  -1920,0 800x600\n", "").unwrap(),
+            "-1920,0 800x600"
+        );
+        // User cancel: exit 1 with "selection cancelled" on stderr, or empty / 0x0 on exit 0.
+        assert!(matches!(
+            classify_slurp_output(Some(1), "", "selection cancelled\n"),
+            Err(CaptureError::Cancelled)
+        ));
+        assert!(matches!(
+            classify_slurp_output(Some(0), "", ""),
+            Err(CaptureError::Cancelled)
+        ));
+        assert!(matches!(
+            classify_slurp_output(Some(0), "10,20 0x0\n", ""),
+            Err(CaptureError::Cancelled)
+        ));
+        // Runtime/compositor/X11/signal failures must NOT masquerade as Cancelled.
+        assert!(matches!(
+            classify_slurp_output(Some(1), "", "failed to connect to display\n"),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(matches!(
+            classify_slurp_output(
+                Some(1),
+                "",
+                "compositor doesn't support zwlr_layer_shell_v1\n"
+            ),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(matches!(
+            classify_slurp_output(Some(2), "", "selection cancelled\n"),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(matches!(
+            classify_slurp_output(None, "", ""),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+    }
+
+    #[test]
+    fn windows_frame_recv_distinguishes_disconnected_failure_from_timeout() {
+        assert_eq!(
+            map_frame_recv(Ok(Ok((2, 2, vec![0; 16])))).unwrap(),
+            (2, 2, vec![0; 16])
+        );
+        assert!(matches!(
+            map_frame_recv(Ok(Err(Failure::Capture))),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(matches!(
+            map_frame_recv(Err(mpsc::RecvTimeoutError::Disconnected)),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(matches!(
+            map_frame_recv(Err(mpsc::RecvTimeoutError::Timeout)),
+            Err(CaptureError::Failed(Failure::Timeout))
+        ));
+    }
+
+    #[test]
+    fn collect_first_frame_returns_rgba_and_stops_on_all_paths() {
+        let expected = crate::geometry::CaptureRect {
+            x: 10,
+            y: 20,
+            width: 2,
+            height: 2,
+        };
+        // Happy path returns CapturedImage::Rgba and calls stop.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((2, 2, vec![255; 16]))).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let img = collect_first_frame(rx, Duration::from_secs(1), expected, move || {
+            flag.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(matches!(
+            img,
+            CapturedImage::Rgba {
+                width: 2,
+                height: 2,
+                ref pixels
+            } if pixels.len() == 16
+        ));
+
+        // Disconnected sender maps to Failure::Capture (not Timeout) and stops.
+        let (tx, rx) = mpsc::channel::<FrameMessage>();
+        drop(tx);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let err = collect_first_frame(rx, Duration::from_secs(1), expected, move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(matches!(err, Err(CaptureError::Failed(Failure::Capture))));
+        assert!(stopped.load(Ordering::SeqCst));
+
+        // Dimension/byte-length mismatch is rejected.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((2, 2, vec![255; 8]))).unwrap();
+        let err = collect_first_frame(rx, Duration::from_secs(1), expected, || {});
+        assert!(matches!(err, Err(CaptureError::Failed(Failure::Capture))));
+
+        // Timeout triggers off-thread stop and returns Failure::Timeout promptly.
+        let (_tx_held, rx) = mpsc::channel::<FrameMessage>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let err = collect_first_frame(rx, Duration::from_millis(20), expected, move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(matches!(err, Err(CaptureError::Failed(Failure::Timeout))));
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn linux_backend_selection_handles_wayland_x11_and_headless() {
+        assert_eq!(
+            select_linux_backend(Some("wayland-0"), Some(":0")),
+            Some(LinuxBackend::WlrootsThenPortal)
+        );
+        assert_eq!(
+            select_linux_backend(Some("wayland-1"), None),
+            Some(LinuxBackend::WlrootsThenPortal)
+        );
+        assert_eq!(
+            select_linux_backend(Some(""), Some(":0")),
+            Some(LinuxBackend::X11Maim)
+        );
+        assert_eq!(
+            select_linux_backend(None, Some(":0")),
+            Some(LinuxBackend::X11Maim)
+        );
+        assert_eq!(select_linux_backend(None, None), None);
+        assert_eq!(select_linux_backend(Some("  "), Some("")), None);
+    }
+
+    #[test]
+    fn maim_error_classification_distinguishes_cancel_from_failure() {
+        assert!(matches!(
+            classify_maim_error(Some(1), "Selection was cancelled.\n"),
+            CaptureError::Cancelled
+        ));
+        assert!(matches!(
+            classify_maim_error(Some(1), "Failed to detect a selection\n"),
+            CaptureError::Cancelled
+        ));
+        assert!(matches!(
+            classify_maim_error(Some(1), "Failed to open X display\n"),
+            CaptureError::Failed(Failure::Capture)
+        ));
+        assert!(matches!(
+            classify_maim_error(None, "Selection was cancelled.\n"),
+            CaptureError::Failed(Failure::Capture)
+        ));
+    }
+
+    #[test]
+    fn portal_uri_and_response_parsing_handles_success_cancel_errors_and_escaping() {
+        assert_eq!(
+            parse_file_uri("file:///tmp/Screenshot%20from%202026.png"),
+            Some(PathBuf::from("/tmp/Screenshot from 2026.png"))
+        );
+        assert_eq!(
+            parse_file_uri("file://localhost/tmp/shot.png"),
+            Some(PathBuf::from("/tmp/shot.png"))
+        );
+        // Reject non-local hosts, wrong schemes, NUL escapes, truncated escapes.
+        assert_eq!(parse_file_uri("file://evil.example/tmp/shot.png"), None);
+        assert_eq!(parse_file_uri("https://example.com/shot.png"), None);
+        assert_eq!(parse_file_uri("file:///tmp/bad%00.png"), None);
+        assert_eq!(parse_file_uri("file:///tmp/bad%2"), None);
+
+        // Structured portal helper outputs.
+        assert_eq!(
+            parse_portal_response("OK file:///tmp/my%20shot.png\n").unwrap(),
+            PathBuf::from("/tmp/my shot.png")
+        );
+        assert_eq!(
+            parse_portal_response("OK file:///tmp/user's%20shot.png\n").unwrap(),
+            PathBuf::from("/tmp/user's shot.png")
+        );
+        assert!(matches!(
+            parse_portal_response("CANCEL\n"),
+            Err(CaptureError::Cancelled)
+        ));
+        assert!(matches!(
+            parse_portal_response("TIMEOUT\n"),
+            Err(CaptureError::Failed(Failure::Timeout))
+        ));
+        assert!(matches!(
+            parse_portal_response("ERR\n"),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(matches!(
+            parse_portal_response(""),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        // Non-local URI fails closed.
+        assert!(matches!(
+            parse_portal_response("OK file://remote/tmp/a.png\n"),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        // Verify the embedded Python helper preserves single-connection subscribe-before-call.
+        assert!(PORTAL_SCREENSHOT_PY.contains("Gio.bus_get_sync"));
+        assert!(PORTAL_SCREENSHOT_PY.contains("signal_subscribe"));
+        assert!(PORTAL_SCREENSHOT_PY.contains("actual_path != expected_path"));
     }
 }
