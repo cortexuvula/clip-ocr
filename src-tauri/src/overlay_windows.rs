@@ -1079,7 +1079,7 @@ impl Win32RegionSelector {
 /// `DestroyWindow` so synchronous `WM_DESTROY` / `WM_NCDESTROY` callbacks
 /// never touch `Shared`.
 fn destroy_overlays(shared_cell: &RefCell<Shared>) -> Vec<HWND> {
-    let hwnds: Vec<HWND> = shared_cell.borrow_mut().hwnds.drain(..).collect();
+    let hwnds: Vec<HWND> = std::mem::take(&mut shared_cell.borrow_mut().hwnds);
     for &hwnd in &hwnds {
         // SAFETY: our window on this thread; no RefCell borrow is held.
         unsafe {
