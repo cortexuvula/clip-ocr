@@ -1,8 +1,8 @@
 # ClipOCR
 
-A standalone menu-bar utility: **CmdOrCtrl+Alt+X → drag-select → on-device OCR → text on the clipboard**. No main window, accounts, remote OCR, history, or analytics. Recognized text never leaves the device: the ONLY network requests ClipOCR ever makes are the optional update check and user-confirmed signed update download (see [Updates](#updates)), which contact github.com and GitHub's release-asset hosts.
+A standalone menu-bar utility: **CmdOrCtrl+Alt+X → drag-select → on-device OCR → text on the clipboard**. Also supports on-device OCR from **clipboard images** and **local image files** (PNG, JPEG, WebP, TIFF), **QR/barcode decoding**, **code/literal**, **table/column**, **smart reflow**, and **append** modes, plus optional **quick review** and opt-in **RAM-only session history** (cleared on exit, never written to disk). No main window, accounts, remote OCR, persistent history, or analytics. Recognized text never leaves the device: the ONLY network requests ClipOCR ever makes are the optional update check and user-confirmed signed update download (see [Updates](#updates)), which contact github.com and GitHub's release-asset hosts.
 
-**Website and downloads: <https://clipocr.ca>** — platform packages, privacy behaviour and the exact caveats for each OS. The [latest release](https://github.com/cortexuvula/clip-ocr/releases/latest) holds the installers.
+**Website and downloads: <https://clipocr.ca>** — platform packages, privacy behaviour and the exact caveats for each OS. The [latest release](https://github.com/cortexuvula/clip-ocr/releases/latest) holds the installers, and ready-to-publish package manager manifest templates live in [`packaging/`](packaging/) (Homebrew Cask, Winget, Scoop, Arch AUR).
 
 ## Status and platform scope
 
@@ -10,9 +10,9 @@ Cross-platform single codebase (Tauri 2 + Rust). Engines are all on-device and n
 
 | Platform | Capture | OCR engine |
 |----------|---------|------------|
-| macOS | system region picker (`screencapture`) | Apple Vision, in-process via objc2 (no Swift helper, no image IPC file) |
-| Linux (Wayland / X11) | `slurp` + `grim` (wlroots Wayland), `xdg-desktop-portal` Screenshot fallback (GNOME/KDE Wayland), or `maim -s` fallback (X11) | Tesseract (`tesseract-rs`) |
-| Windows | crosshair drag-to-select region overlay (Snipping Tool style, per-monitor, direct WGC RGBA crop) | `Windows.Media.Ocr` (WinRT) |
+| macOS | system region picker (`screencapture`), clipboard image, or local image file | Apple Vision, in-process via objc2 (text + `VNDetectBarcodesRequest` QR/barcodes; no Swift helper, no image IPC file) |
+| Linux (Wayland / X11) | `slurp -d` + `grim` (wlroots Wayland), `xdg-desktop-portal` Screenshot fallback (GNOME/KDE Wayland), `maim -s` fallback (X11), clipboard image, or local image file | Tesseract (`tesseract-rs`) + pure-Rust `rqrr` QR fallback |
+| Windows | crosshair drag-to-select region overlay (Snipping Tool style, per-monitor, frozen-screen & Spacebar/Arrow fine-tuning, direct WGC RGBA crop), clipboard image, or local image file | `Windows.Media.Ocr` (WinRT) + pure-Rust `rqrr` QR fallback |
 
 macOS 12+ is the deployment target. Linux has been exercised on Hyprland/wlroots (Omarchy), with `xdg-desktop-portal` fallback for non-wlroots Wayland (GNOME/KDE) and `maim` fallback for X11; Windows has been exercised on Windows 11.
 
@@ -22,16 +22,17 @@ macOS 12+ is the deployment target. Linux has been exercised on Hyprland/wlroots
 
 ClipOCR checks for updates only when YOU ask it to (tray → **Check for updates…** or Settings), or — only if you enable it in Settings — automatically at most once a day. Checks never download or install anything on their own. When a newer version exists, ClipOCR notifies you and lets you either review the release notes or explicitly confirm an in-app signed update & restart.
 
-- Endpoint: `https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json` (fixed; both update checks and artifact downloads enforce HTTPS-only redirects restricted to `github.com/cortexuvula/clip-ocr/releases/download/` and GitHub's release-asset CDN hosts).
+- Endpoints: `https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json` (Stable channel, default) or `https://github.com/cortexuvula/clip-ocr/releases/latest/download/beta.json` with automatic fallback to `latest.json` when opted into the **Beta** channel (`update_channel = "beta"`). Both update checks and artifact downloads enforce HTTPS-only redirects restricted to `github.com/cortexuvula/clip-ocr/releases/download/` and GitHub's release-asset CDN hosts.
 - Zero telemetry: the check request carries nothing but the GET — no version, platform, or install identifier. GitHub sees your IP address; that is unavoidable.
-- Automatic checks: opt-in in Settings (**Check automatically for updates (daily)**), default OFF, at most once per 24h, never during a capture, with 6h/12h/24h backoff after failures (persisting only local epoch timestamps in `update-cadence.toml`). Turn it off at any time in Settings.
+- Automatic checks: opt-in in Settings (**Check automatically for updates (daily)**), default OFF, at most once per 24h, never during a capture, with 6h/12h/24h backoff after failures (persisting only local epoch timestamps and an optional `skipped_version` in `update-cadence.toml`). You can persistently **Skip this version** (automatically cleared when a newer release arrives) or turn automatic checks off at any time in Settings.
+- Release notes: `latest.json` and `beta.json` carry sanitized plain-text release notes extracted automatically from [`CHANGELOG.md`](CHANGELOG.md) (falling back to GitHub's release-notes API), shown directly in Settings and the confirmation dialog alongside a link to the full GitHub release page.
 - User-confirmed Ed25519-signed self-update: supported on **macOS** (universal `.app`), **Windows x64** (NSIS and MSI), and **Linux x64 AppImage**. Clicking **Install update & restart…** (or tray → **Update to vX.Y.Z…**) opens a native confirmation dialog first; only after you confirm does ClipOCR download the release artifact (with a **Cancel download** option while downloading), verify its Ed25519 (minisign) signature and signed version against the public key bundled in `src-tauri/tauri.conf.json`, install the update, and restart. On Linux `.deb`/`.rpm` (non-AppImage) or non-writable macOS installs, ClipOCR shows **Review update vX.Y.Z…** and opens the GitHub release page in your browser instead.
 - Every failure (offline, proxy/TLS, 404, rate limit, malformed manifest, download error, signature verification failure, or install failure) is reported as a typed status — never as "up to date" — and never affects OCR. Install failures preserve the known update metadata so you can retry directly or open the release notes.
 - The tray menu shows an `Updates:` status row; the action says `Check for updates…` and becomes `Update to vX.Y.Z…` (or `Review update vX.Y.Z…` when in-app install is unavailable) alongside a `Release notes…` item when a newer version is known.
 
 ## Build and run
 
-Prerequisites: a current stable Rust toolchain, Xcode Command Line Tools, and the Tauri 2 CLI (`cargo install tauri-cli --version '^2' --locked`). The dependency lockfile is committed. Building dependencies initially needs a populated Cargo cache or a package download; the application itself does not need network access. There is no Node build step: the small Settings/progress UI is bundled HTML/CSS/JavaScript.
+Prerequisites: a current stable Rust toolchain (`1.90+`), Xcode Command Line Tools (macOS), and the pinned Tauri 2 CLI (`npm install -g @tauri-apps/cli@2.13.1` or `cargo install tauri-cli --version '=2.13.1' --locked`). The dependency lockfile is committed. Building dependencies initially needs a populated Cargo cache or a package download; the application itself does not need network access. There is no Node build step: the small Settings/progress UI is bundled HTML/CSS/JavaScript.
 
 From the repository root:
 
@@ -49,13 +50,14 @@ The tray contains Capture, hotkey status (explicit **INACTIVE** on registration 
 
 ### Linux (Wayland and X11)
 
-Dependencies: `tesseract` with the language data you need (e.g. `tesseract-data-eng`), plus the capture backend for your session:
+Dependencies: `tesseract` with the language data you need (e.g. `tesseract-data-eng` / `tesseract-ocr-eng` — declared automatically as package dependencies in `.deb` and `.rpm` bundles), plus the capture backend for your session:
 
-1. **wlroots Wayland** (Hyprland, Sway, River): `slurp` + `grim` (preferred; streams PNG over pipes with zero temp files).
-2. **Non-wlroots Wayland fallback** (GNOME Mutter, KDE KWin, or when `slurp`/`grim` is unavailable): `org.freedesktop.portal.Screenshot` (`interactive: true`) via `gdbus`. Note that the desktop portal writes a temporary screenshot file in the compositor/portal-managed directory; ClipOCR reads it under strict size bounds and immediately unlinks it after reading, so the file lives only briefly on disk.
+1. **wlroots Wayland** (Hyprland, Sway, River): `slurp` + `grim` (preferred; `slurp -d` shows live dimensions and streams PNG over pipes with zero temp files).
+2. **Non-wlroots Wayland fallback** (GNOME Mutter, KDE KWin, or when `slurp`/`grim` is unavailable): `org.freedesktop.portal.Screenshot` (`interactive: true`) via `python3` + PyGObject (`python3-gi` / `python-gobject`, importing `gi.repository.Gio` and `GLib`). Note that the desktop portal writes a temporary screenshot file in the compositor/portal-managed directory; ClipOCR validates it (`O_NOFOLLOW`, owner UID, byte/PNG bounds) and immediately unlinks it after reading, so the file lives only briefly on disk.
 3. **X11 fallback** (`WAYLAND_DISPLAY` unset): `maim -s` streamed over a pipe (zero temp files).
+4. **Optional Wayland clipboard fallback:** `wl-clipboard` (`wl-copy`) is recommended on Wayland compositors without `ext-data-control`.
 
-ClipOCR finds the tessdata directory itself and passes it to the OCR engine, because the `libtesseract` shipped in the bundle carries the path compiled into the build host's package (Debian's `/usr/share/tesseract-ocr/5/tessdata`) rather than the path your distribution uses. Resolution order: `TESSDATA_PREFIX` (either the tessdata directory or its parent), `/usr/share/tessdata`, `/usr/share/tesseract-ocr/{5,4.00}/tessdata`, `/usr/local/share/tessdata`, then any `/usr/share/tesseract-ocr/*/tessdata` found at runtime (sorted newest-version-first). If nothing matches, the engine falls back to the library's own resolution.
+Release Linux bundles are built on **Ubuntu 22.04** (glibc 2.35) so the AppImage runs across Ubuntu 22.04 LTS+, Debian 12+, Linux Mint 21+, Fedora, and Arch. ClipOCR discovers `tessdata` across all standard distro paths and merges installed languages across every populated directory: `TESSDATA_PREFIX` (either the tessdata directory or its parent), `/usr/share/tessdata`, `/usr/share/tesseract-ocr/{5,4.00}/tessdata`, `/usr/local/share/tessdata`, `/opt/homebrew/share/tessdata`, `/run/current-system/sw/share/tessdata`, and any `/usr/share/tesseract-ocr/*/tessdata` found at runtime (sorted newest-version-first). If nothing matches, the engine falls back to the library's own resolution.
 
 The resident is started from `~/.config/autostart/clipocr.desktop`. Include `DISPLAY=:0` in `Exec=` so the X11-backed shortcut registration has a display, and keep the WebKit workarounds on NVIDIA/wlroots:
 
@@ -98,13 +100,35 @@ language = "en-US"     # "eng" on Linux
 secondary_languages = []
 min_confidence = 0.5
 collapse_line_breaks = false
+code_mode = false
+smart_reflow = false
+table_mode = false
+append_mode = false
+auto_detect_language = true
+hotkey_alt_lines = ""
+hotkey_append = ""
+hotkey_clipboard_image = ""
+hotkey_repeat_region = ""
+review_before_copy = false
+pill_preview = false
+session_history = false
+sound_feedback = false
+pill_enabled = true
+pill_duration_ms = 1800
+monochrome_tray_icon = false
 launch_at_login = false
 update_checks = false
+update_channel = "stable"
+onboarding_completed = false
 ```
 
-- `secondary_languages`: optional list of additional installed language tags passed alongside the primary `language` (Apple Vision recognition language list on macOS; `+`-joined language packs on Linux Tesseract).
+- `secondary_languages`: optional list of additional installed language tags passed alongside the primary `language` (Apple Vision recognition language list on macOS; `+`-joined language packs on Linux Tesseract; sequential fallback on Windows WinRT).
+- `code_mode` / `smart_reflow` / `table_mode` / `append_mode`: OCR formatting and recognition modes — disable autocorrect/dictionary for code, reflow wrapped paragraphs while de-hyphenating soft wraps, reconstruct tabular columns, or append recognized text to existing clipboard text.
+- `auto_detect_language`: explicit macOS 13+ Apple Vision language auto-detection toggle (default `true`).
+- `hotkey_alt_lines`, `hotkey_append`, `hotkey_clipboard_image`, `hotkey_repeat_region`: optional secondary global shortcuts (validated for modifiers and uniqueness against the primary hotkey).
+- `review_before_copy` / `pill_preview` / `session_history` / `sound_feedback` / `pill_enabled` / `pill_duration_ms` / `monochrome_tray_icon`: workflow and feedback options. `session_history` is strictly **RAM-only** (never persisted to disk and cleared on quit).
 - `min_confidence`: finite threshold in `0.0`–`1.0` (default `0.5`) applied by engines that report confidence (Apple Vision); set to `0.0` to disable low-confidence gating.
-- `update_checks`: opt-in daily update check (default `false`). Local cadence timestamps are persisted in `update-cadence.toml` in the same app-data directory without server-issued tokens or ETags.
+- `update_checks` / `update_channel`: opt-in daily update check (default `false`) and channel selector (`"stable"` or `"beta"`). Local cadence timestamps and optional `skipped_version` are persisted in `update-cadence.toml` in the same app-data directory without server-issued tokens or ETags. Settings also supports privacy-safe TOML config export/import and diagnostics copy.
 
 The engine type is an offline allowlist (`macVision`, `Tesseract`, `WinRT`); only the engine shipped on the current platform is selectable (Apple Vision on macOS, Tesseract on Linux, WinRT on Windows). Unknown engine/provider fields and remote overrides are rejected, not routed through a configurable provider stack.
 
@@ -130,7 +154,7 @@ A failed clipboard write **can never report copied**. Empty/low-confidence/cance
 
 Local IPC supplements Tauri's single-instance plugin, whose fire-and-forget callback cannot return a terminal result: macOS and Linux use a private owner-only (`0600`) Unix-domain socket (`cli.sock`) in the `0700` app-data directory, and Windows uses a per-profile named pipe (`\\.\pipe\clipocr-<hash>`) in `PipeMode::Message` secured with a current-user-only SID DACL. The resident accepts **only the exact `--capture-ocr` request**, not arbitrary arguments/settings/paths. Each requester gets its own terminal reply. On cold start the CLI serializes launchers via `launch.lock`, starts the resident without capture arguments, waits for plugins/tray/config to finish setup, then submits exactly one request. Concurrent triggers return `in_progress`, not queued or stacked pickers. Lost responses are failed; a sent request is never silently retried. Startup readiness is bounded to 20 seconds and a request to 640 seconds. Transport failure is nonzero, never an accepted-as-copied success.
 
-No arguments starts the tray resident. `--help` documents the contract. Other flags are rejected. On a Wayland session, bind `clipocr --capture-ocr` from your compositor, because the in-app global shortcut cannot receive events there; the capture itself runs through `slurp` + `grim` on wlroots, falling back to `xdg-desktop-portal` on GNOME/KDE Wayland (and `maim -s` on X11).
+No arguments starts the tray resident. `--help` documents the full CLI contract, including `--capture-ocr` and v0.9 mode/source flags (such as clipboard-image OCR, local image-file OCR, repeat-region capture, formatting overrides, and diagnostics). Unknown flags are rejected. On a Wayland session, bind `clipocr --capture-ocr` from your compositor, because the in-app global shortcut cannot receive events there; the capture itself runs through `slurp -d` + `grim` on wlroots, falling back to `xdg-desktop-portal` on GNOME/KDE Wayland (and `maim -s` on X11).
 
 ## Privacy, storage, bounds, and lifetime
 
@@ -173,16 +197,45 @@ Also test the downloaded/quarantined distributed artifact on a clean account. Ta
 Public releases are built and published by [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*` tag pushes or manual `workflow_dispatch`:
 
 - **Version syncing**: `src-tauri/Cargo.toml`, `Cargo.lock` (`name = "clipocr"`), and `src-tauri/tauri.conf.json` must all carry the exact `X.Y.Z` version matching tag `vX.Y.Z` (validated in `create-release` before any build starts).
-- **Draft-then-publish atomicity**: `create-release` removes any superseded draft for the same tag (refusing to touch published releases) and creates a draft pinned to `github.sha`. After `quality-gate` (formatting, clippy, tests, release verifier unit tests, and Linux tessdata mutation proof) passes, `build-release` builds and signs macOS universal (`.app.tar.gz` + `.dmg`, verified with `codesign --verify --deep --strict`, `xcrun stapler validate`, and `spctl --assess`), Windows x64 (NSIS + MSI), and Linux x64 (AppImage, `.deb`, `.rpm`) using `src-tauri/tauri.release.conf.json` (`bundle.createUpdaterArtifacts = true`).
-- **Pre-publish cryptographic verification**: `publish-release` checks out the repo and runs `scripts/verify_release_manifest.js` to verify every required updater artifact + `.sig` against `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` (including the signed `version:` trusted comment), validates the generated `latest.json` manifest (for stable releases), uploads `SHA256SUMS.txt`, and flips `draft: false` as the final step.
-- **Required GitHub Actions secrets**: `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), `BUILD_CERTIFICATE_BASE64`, `P12_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_KEY` (`.p8` contents), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER`.
+- **Draft-then-publish atomicity & real release notes**: `create-release` extracts release notes from [`CHANGELOG.md`](CHANGELOG.md) (falling back to GitHub's `generateReleaseNotes` API), removes any superseded draft for the same tag (refusing to touch published releases), and creates a draft pinned to `github.sha`. After `quality-gate` (formatting, clippy, tests, release verifier unit tests, smoke script syntax check, and Linux tessdata mutation proof) passes, `build-release` installs the pinned `@tauri-apps/cli`, builds and signs macOS universal (`.app.tar.gz` + `.dmg`, verifying both `.app` and `.dmg` with `codesign --verify`, `xcrun stapler validate`, and `spctl --assess`), Windows x64 (NSIS + MSI, with optional Authenticode signing + `signtool verify /pa` when Windows cert secrets are configured), and Linux x64 on **Ubuntu 22.04** (glibc 2.35 AppImage, `.deb`, `.rpm`), and runs `scripts/smoke_resident.py` on every platform before publish.
+- **Pre-publish cryptographic verification & SLSA provenance**: `publish-release` runs `scripts/verify_release_manifest.js` to verify every required updater artifact + `.sig` against `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` (including the signed `version:` trusted comment), validates and uploads `latest.json` (stable) or `beta.json` (prerelease, also mirrored onto the latest stable release so `/releases/latest/download/beta.json` resolves cleanly), uploads `SHA256SUMS.txt`, attaches SLSA build provenance attestations (`actions/attest-build-provenance`) for all release assets and `SHA256SUMS.txt`, and flips `draft: false` as the final step.
+- **Required GitHub Actions secrets**: `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), `BUILD_CERTIFICATE_BASE64`, `P12_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_KEY` (`.p8` contents), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER`. Optional Windows Authenticode signing secrets: `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD`, and optional `WINDOWS_TIMESTAMP_URL`.
 - **Ed25519 updater key rotation**: keep the minisign private key backed up offline. Rotating `TAURI_SIGNING_PRIVATE_KEY` requires first shipping a transitional release signed with the old key whose `src-tauri/tauri.conf.json` embeds the new `plugins.updater.pubkey` (or publishing an explicit manual-upgrade release), because existing installs verify updates strictly against the embedded `pubkey`.
-- **Verifying downloaded installers**: each release ships `SHA256SUMS.txt`. Verify manual downloads with:
+- **Verifying downloaded installers**: each release ships `SHA256SUMS.txt` and GitHub SLSA build provenance attestations. Verify manual downloads with:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # macOS
 sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
+gh attestation verify <downloaded-file> --repo cortexuvula/clip-ocr   # SLSA provenance (any OS)
 ```
+
+On Windows PowerShell:
+
+```powershell
+# Compare the installer's SHA-256 hash against the matching line in SHA256SUMS.txt
+$expected = (Select-String -Path .\SHA256SUMS.txt -Pattern 'ClipOCR_.*_x64-setup\.exe$').Line.Split(' ')[0]
+$actual   = (Get-FileHash .\ClipOCR_0.9.0_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+if ($actual -eq $expected) { "OK" } else { throw "Checksum mismatch: $actual != $expected" }
+```
+
+### Package manager manifests
+
+Ready-to-publish manifest templates are maintained under [`packaging/`](packaging/):
+
+- **Homebrew Cask (macOS):** [`packaging/homebrew/clipocr.rb`](packaging/homebrew/clipocr.rb)
+- **Winget (Windows):** [`packaging/winget/ClipOCR.ClipOCR.yaml`](packaging/winget/ClipOCR.ClipOCR.yaml)
+- **Scoop (Windows):** [`packaging/scoop/clipocr.json`](packaging/scoop/clipocr.json)
+- **Arch AUR `clipocr-bin` (Linux):** [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)
+
+## Troubleshooting
+
+See [`docs/troubleshooting.md`](docs/troubleshooting.md) for detailed platform troubleshooting, including:
+- **macOS:** Screen Recording permission (TCC grant/re-grant after moving or rebuilding), Gatekeeper/App Translocation, and Launch at login.
+- **Linux:** Wayland (`slurp`/`grim`, GNOME/KDE `python3-gi` portal, compositor hotkey binds, `wl-clipboard`, WebKit NVIDIA flags), X11 (`maim`), `tessdata` installation, and AppImage `libfuse2`.
+- **Windows:** Installing `Windows.Media.Ocr` language packs, elevated-window UIPI limits, and SmartScreen verification.
+- **General:** Hotkey `INACTIVE` conflicts, `0700` private data directory checks, and self-update recovery.
+
+For security reporting and contributing guidelines, see [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Verification
 

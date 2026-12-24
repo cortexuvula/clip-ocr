@@ -14,15 +14,15 @@
       "capabilities": [
         {
           "identifier": "ui-events",
-          "description": "Allow Settings and Progress windows to listen for backend status push events.",
-          "windows": ["settings", "progress"],
+          "description": "Allow Settings, Progress, and Review windows to listen for backend status push events.",
+          "windows": ["settings", "progress", "review"],
           "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
         },
         {
           "identifier": "settings-window",
-          "description": "Allow Settings window to close itself via keyboard shortcut (Esc).",
-          "windows": ["settings"],
-          "permissions": ["core:window:allow-close"]
+          "description": "Allow Settings and Review windows to close or destroy themselves cleanly (Esc and onCloseRequested).",
+          "windows": ["settings", "review"],
+          "permissions": ["core:window:allow-close", "core:window:allow-destroy"]
         }
       ]
     }
@@ -42,6 +42,15 @@
     "macOS": {
       "minimumSystemVersion": "12.0",
       "infoPlist": "Info.plist"
+    },
+    "linux": {
+      "deb": {
+        "depends": ["tesseract-ocr", "tesseract-ocr-eng"],
+        "recommends": ["slurp", "grim", "maim", "python3-gi", "wl-clipboard"]
+      },
+      "rpm": {
+        "depends": ["tesseract", "tesseract-langpack-eng"]
+      }
     },
     "targets": "all"
   },

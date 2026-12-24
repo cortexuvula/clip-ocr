@@ -448,3 +448,126 @@ test('enforces strict minisign encoding, UTF-8, base64 pubkey, and empty version
     /Signed version mismatch/
   );
 });
+
+test('supports SemVer 2.0.0 prerelease validation for beta.json manifests', () => {
+  assert.equal(verifier.isValidSemver('0.9.0-rc.1', { allowPrerelease: true }), true);
+  assert.equal(verifier.isValidSemver('0.9.0-beta.2', { allowPrerelease: true }), true);
+  assert.equal(verifier.isValidSemver('0.9.0-alpha.0', { allowPrerelease: true }), true);
+  assert.equal(verifier.isValidSemver('0.9.0-rc.01', { allowPrerelease: true }), false);
+  assert.equal(verifier.isValidSemver('0.9.0-', { allowPrerelease: true }), false);
+  assert.equal(verifier.isValidSemver('0.9.0+build.1', { allowPrerelease: true }), false);
+  assert.equal(verifier.isValidSemver('0.9.0-rc.1', { allowPrerelease: false }), false);
+  assert.equal(verifier.isValidReleaseTag('v0.9.0-rc.01'), false);
+
+  const fix = makeMinisignFixture({
+    trustedComment: 'timestamp:1766500000\tfile:ClipOCR.app.tar.gz\tversion:0.9.0-rc.1',
+  });
+  const baseUrl = 'https://github.com/cortexuvula/clip-ocr/releases/download/v0.9.0-rc.1';
+  const betaManifest = {
+    version: '0.9.0-rc.1',
+    notes: 'Added: Beta channel support and table mode.',
+    notes_url: 'https://github.com/cortexuvula/clip-ocr/releases/tag/v0.9.0-rc.1',
+    pub_date: '2026-12-24T12:00:00.000Z',
+    platforms: {
+      'darwin-aarch64': { signature: fix.sigB64, url: `${baseUrl}/ClipOCR.app.tar.gz` },
+      'darwin-x86_64': { signature: fix.sigB64, url: `${baseUrl}/ClipOCR.app.tar.gz` },
+      'windows-x86_64': {
+        signature: fix.sigB64,
+        url: `${baseUrl}/ClipOCR_0.9.0-rc.1_x64-setup.exe`,
+      },
+      'windows-x86_64-nsis': {
+        signature: fix.sigB64,
+        url: `${baseUrl}/ClipOCR_0.9.0-rc.1_x64-setup.exe`,
+      },
+      'windows-x86_64-msi': {
+        signature: fix.sigB64,
+        url: `${baseUrl}/ClipOCR_0.9.0-rc.1_x64_en-US.msi`,
+      },
+      'linux-x86_64': {
+        signature: fix.sigB64,
+        url: `${baseUrl}/ClipOCR_0.9.0-rc.1_amd64.AppImage`,
+      },
+      'linux-x86_64-appimage': {
+        signature: fix.sigB64,
+        url: `${baseUrl}/ClipOCR_0.9.0-rc.1_amd64.AppImage`,
+      },
+    },
+  };
+  const manifestText = JSON.stringify(betaManifest, null, 2) + '\n';
+
+  // Default (stable) mode must still reject prerelease versions
+  assert.throws(
+    () =>
+      verifier.validateLatestJson({
+        manifestText,
+        expectedVersion: '0.9.0-rc.1',
+        owner: 'cortexuvula',
+        repo: 'clip-ocr',
+      }),
+    /not strict X\.Y\.Z/
+  );
+
+  // Beta mode validates prerelease manifests with full tag/URL/signature enforcement
+  const ok = verifier.validateLatestJson({
+    manifestText,
+    expectedVersion: '0.9.0-rc.1',
+    owner: 'cortexuvula',
+    repo: 'clip-ocr',
+    allowPrerelease: true,
+  });
+  assert.equal(ok.version, '0.9.0-rc.1');
+  assert.equal(ok.platformCount, 7);
+});
+
+test('extractChangelogNotes parses Keep-a-Changelog sections and sanitizes plain text', () => {
+  const fs = require('node:fs');
+  const sample = [
+    '# Changelog',
+    '',
+    '## [0.9.0-rc.1] - 2026-12-25',
+    '',
+    '### Added',
+    '- **Code mode**: Disables `autocorrect` for [docs](https://example.com).',
+    '- Beta channel support\x00with control char.',
+    '',
+    '## [0.8.0] - 2026-12-24',
+    '',
+    '### Fixed',
+    '- Hardened updater.',
+    '',
+    '[0.9.0-rc.1]: https://github.com/cortexuvula/clip-ocr/compare/v0.8.0...v0.9.0-rc.1',
+    '[0.8.0]: https://github.com/cortexuvula/clip-ocr/releases/tag/v0.8.0',
+  ].join('\n');
+
+  const rc = verifier.extractChangelogNotes(sample, 'v0.9.0-rc.1');
+  assert.ok(rc);
+  assert.match(rc.markdown, /\*\*Code mode\*\*/);
+  assert.doesNotMatch(rc.markdown, /Hardened updater/);
+  assert.equal(
+    rc.plainText,
+    'Added:\n- Code mode: Disables autocorrect for docs.\n- Beta channel supportwith control char.'
+  );
+
+  const v08 = verifier.extractChangelogNotes(sample, '0.8.0');
+  assert.ok(v08);
+  assert.equal(v08.plainText, 'Fixed:\n- Hardened updater.');
+  assert.doesNotMatch(v08.markdown, /\[0\.8\.0\]:/);
+
+  // Missing or malformed version returns null
+  assert.equal(verifier.extractChangelogNotes(sample, '0.99.0'), null);
+  assert.equal(verifier.extractChangelogNotes(sample, 'not-a-version'), null);
+
+  // Truncates long notes cleanly to <= maxChars with ellipsis
+  const longText = 'a'.repeat(1200);
+  const sanitized = verifier.sanitizePlainNotes(longText, 100);
+  assert.equal(Array.from(sanitized).length, 100);
+  assert.ok(sanitized.endsWith('…'));
+
+  // Real repository CHANGELOG.md parses cleanly for shipped releases
+  const repoChangelog = fs.readFileSync(
+    path.resolve(__dirname, '..', 'CHANGELOG.md'),
+    'utf8'
+  );
+  const real08 = verifier.extractChangelogNotes(repoChangelog, '0.8.0');
+  assert.ok(real08 && real08.plainText.length > 0 && real08.plainText.length <= 1000);
+});

@@ -13,9 +13,143 @@ pub const OVERLAY_SELECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Non-interactive deadline for grabbing a single frame after region selection
 /// has already completed (Windows WGC frame grab, Linux `grim`).
 pub const FRAME_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
+/// Short per-monitor deadline when pre-capturing frozen frames before showing
+/// the Windows region overlay (falls back seamlessly to live overlay on timeout).
+#[cfg(target_os = "windows")]
+const FROZEN_PRECAPTURE_DEADLINE: Duration = Duration::from_secs(2);
 /// Slow compositors may need this raised. The Windows overlay sleeps this long
 /// after hiding its windows so the dim layer is gone before the frame grab.
 pub const OVERLAY_HIDE_GRACE: Duration = Duration::from_millis(250);
+
+/// Privacy-safe diagnostics describing the detected Linux display session,
+/// active capture backend, available helper binaries, and any missing-tool hint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LinuxCaptureDiagnostics {
+    pub session: String,
+    pub backend: String,
+    pub available_tools: Vec<String>,
+    pub missing_hint: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn command_on_path_in(name: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let Some(paths) = path_var else {
+        return false;
+    };
+    for dir in std::env::split_paths(paths) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        return true;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_capture_diagnostics_with(
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+    mut has_tool: impl FnMut(&str) -> bool,
+) -> LinuxCaptureDiagnostics {
+    const TOOLS: &[&str] = &["slurp", "grim", "python3", "maim", "wl-copy"];
+    let available_tools: Vec<String> = TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| has_tool(tool))
+        .map(str::to_owned)
+        .collect();
+    let has = |tool: &str| available_tools.iter().any(|t| t == tool);
+
+    match select_linux_backend(wayland_display, x11_display) {
+        Some(LinuxBackend::WlrootsThenPortal) => {
+            let (backend, missing_hint) = if has("slurp") && has("grim") {
+                ("wlroots (slurp + grim)".to_owned(), None)
+            } else if has("python3") {
+                (
+                    "xdg-desktop-portal (python3-gi)".to_owned(),
+                    Some(
+                        "Install slurp and grim for faster zero-file wlroots capture, or ensure python3-gi is installed for GNOME/KDE portal capture."
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (
+                    "none".to_owned(),
+                    Some(
+                        "Install slurp and grim (wlroots Wayland) or python3 + python3-gi (GNOME/KDE Wayland portal)."
+                            .to_owned(),
+                    ),
+                )
+            };
+            LinuxCaptureDiagnostics {
+                session: "wayland".to_owned(),
+                backend,
+                available_tools,
+                missing_hint,
+            }
+        }
+        Some(LinuxBackend::X11Maim) => {
+            let (backend, missing_hint) = if has("maim") {
+                ("x11 (maim)".to_owned(), None)
+            } else {
+                (
+                    "none".to_owned(),
+                    Some("Install maim for X11 interactive region capture.".to_owned()),
+                )
+            };
+            LinuxCaptureDiagnostics {
+                session: "x11".to_owned(),
+                backend,
+                available_tools,
+                missing_hint,
+            }
+        }
+        None => LinuxCaptureDiagnostics {
+            session: "none".to_owned(),
+            backend: "none".to_owned(),
+            available_tools,
+            missing_hint: Some(
+                "No Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) session detected.".to_owned(),
+            ),
+        },
+    }
+}
+
+/// Inspect the current Linux capture environment (session type, backend,
+/// available helper tools, and missing-dependency guidance). On non-Linux
+/// platforms returns a harmless `"n/a"` stub for cross-platform callers.
+pub fn linux_capture_diagnostics() -> LinuxCaptureDiagnostics {
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let x11 = std::env::var("DISPLAY").ok();
+        let path_var = std::env::var_os("PATH");
+        linux_capture_diagnostics_with(wayland.as_deref(), x11.as_deref(), |tool| {
+            command_on_path_in(tool, path_var.as_deref())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        LinuxCaptureDiagnostics {
+            session: "n/a".to_owned(),
+            backend: "n/a".to_owned(),
+            available_tools: Vec::new(),
+            missing_hint: None,
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -67,12 +201,29 @@ impl ScreenPermission for NativePermission {
         permission_granted()
     }
 }
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct LastRegion {
+    monitor_raw: isize,
+    monitor_rect: crate::geometry::CaptureRect,
+    local: crate::geometry::CaptureRect,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct LastRegion {
+    geometry: String,
+    wayland_display: Option<String>,
+}
+
 pub struct PlatformCapture {
     pub root: PathBuf,
     #[cfg(target_os = "macos")]
     live: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     permission: Arc<dyn ScreenPermission>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    last_region: std::sync::Arc<std::sync::Mutex<Option<LastRegion>>>,
 }
 impl PlatformCapture {
     pub fn new(root: PathBuf) -> Self {
@@ -82,11 +233,134 @@ impl PlatformCapture {
             live: Arc::default(),
             #[cfg(target_os = "macos")]
             permission: Arc::new(NativePermission),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            last_region: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Whether an ephemeral last-captured region is currently stored in memory.
+    pub fn has_last_region(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.last_region
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Clear any ephemeral last-selected region from memory.
+    pub fn clear_last_region(&self) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            *self.last_region.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Re-capture the most recently selected screen region without showing an
+    /// interactive picker. Returns `Err(Failure::Unavailable)` if no region has
+    /// been recorded, if the display topology changed, or on macOS where
+    /// `screencapture -i` does not report selected coordinates.
+    pub fn capture_last_region(&self) -> Result<CapturedImage, Failure> {
+        #[cfg(target_os = "windows")]
+        {
+            let stored = *self.last_region.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(last) = stored else {
+                return Err(Failure::Unavailable);
+            };
+            let monitors = crate::overlay_windows::enumerate_monitors()?;
+            let matched = monitors.into_iter().find(|(hmon, rect)| {
+                (hmon.0 as isize) == last.monitor_raw && *rect == last.monitor_rect
+            });
+            let Some((hmon, _)) = matched else {
+                // Display topology changed (monitor unplugged/moved/resized):
+                // clear stale coordinates and fail cleanly.
+                self.clear_last_region();
+                return Err(Failure::Unavailable);
+            };
+            capture_monitor_crop_wgc(hmon, last.local, FRAME_CAPTURE_DEADLINE).map_err(
+                |e| match e {
+                    CaptureError::Failed(f) => f,
+                    CaptureError::Cancelled | CaptureError::PermissionDenied => {
+                        Failure::Unavailable
+                    }
+                },
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let stored = self
+                .last_region
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some(last) = stored else {
+                return Err(Failure::Unavailable);
+            };
+            let current_wl = std::env::var("WAYLAND_DISPLAY").ok();
+            if current_wl != last.wayland_display
+                || !current_wl.as_deref().is_some_and(|v| !v.trim().is_empty())
+            {
+                self.clear_last_region();
+                return Err(Failure::Unavailable);
+            }
+            let geometry = last.geometry;
+            match capture_via_pipe(FRAME_CAPTURE_DEADLINE, move || {
+                let mut cmd = std::process::Command::new("grim");
+                cmd.args(["-g", &geometry, "-t", "png", "-"]);
+                Ok::<std::process::Command, CaptureError>(cmd)
+            }) {
+                Ok(bytes) => Ok(CapturedImage::Png(bytes)),
+                Err(CaptureError::Failed(Failure::Timeout)) => Err(Failure::Timeout),
+                Err(CaptureError::Failed(Failure::InvalidPng)) => Err(Failure::InvalidPng),
+                Err(_) => {
+                    // Likely display topology change (output resized/disconnected).
+                    self.clear_last_region();
+                    Err(Failure::Unavailable)
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err(Failure::Unavailable)
         }
     }
 }
 #[async_trait]
 impl CaptureDevice for PlatformCapture {
+    async fn capture_last_region(&self) -> Result<CapturedImage, CaptureError> {
+        #[cfg(target_os = "windows")]
+        {
+            let last_region = self.last_region.clone();
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || {
+                let temp = PlatformCapture { root, last_region };
+                temp.capture_last_region().map_err(CaptureError::Failed)
+            })
+            .await
+            .map_err(|_| CaptureError::Failed(Failure::Capture))?
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let last_region = self.last_region.clone();
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || {
+                let temp = PlatformCapture { root, last_region };
+                temp.capture_last_region().map_err(CaptureError::Failed)
+            })
+            .await
+            .map_err(|_| CaptureError::Failed(Failure::Capture))?
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err(CaptureError::Failed(Failure::Unavailable))
+        }
+    }
+
     async fn capture(&self) -> Result<CapturedImage, CaptureError> {
         #[cfg(target_os = "macos")]
         {
@@ -112,32 +386,26 @@ impl CaptureDevice for PlatformCapture {
         }
         #[cfg(target_os = "linux")]
         {
-            let bytes = tokio::task::spawn_blocking(capture_linux_png)
+            let last_region = self.last_region.clone();
+            let bytes = tokio::task::spawn_blocking(move || capture_linux_png(&last_region))
                 .await
                 .map_err(|_| CaptureError::Failed(Failure::Capture))??;
             Ok(CapturedImage::Png(bytes))
         }
         #[cfg(target_os = "windows")]
         {
-            use std::sync::mpsc;
             use windows::Win32::Graphics::Dwm::DwmFlush;
-            use windows_capture::{
-                capture::GraphicsCaptureApiHandler,
-                frame::Frame,
-                graphics_capture_api::InternalCaptureControl,
-                monitor::Monitor,
-                settings::{
-                    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-                    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
-                },
-            };
 
-            // Region selection (Snipping-Tool style crosshair overlay, see
-            // overlay_windows.rs) returns the validated HMONITOR, monitor-local
-            // crop rect, and whether WDA_EXCLUDEFROMCAPTURE succeeded.
+            let last_region = self.last_region.clone();
             tokio::task::spawn_blocking(move || {
+                // Best-effort frozen-screen pre-capture across all monitors so
+                // hover tooltips, dropdown menus, and playing video stay frozen
+                // during drag selection. Any pre-capture error cleanly falls
+                // back to the live overlay + post-selection WGC grab.
+                let frozen_frames = precapture_frozen_monitors();
+
                 let selector = crate::overlay_windows::Win32RegionSelector;
-                let selected = match selector.select_region_on_monitor()? {
+                let selected = match selector.select_region_on_monitor_with_frozen(frozen_frames)? {
                     Some(region) => region,
                     // Esc / right-click / click without drag.
                     None => return Err(CaptureError::Cancelled),
@@ -146,6 +414,14 @@ impl CaptureDevice for PlatformCapture {
                 let local = selected.local;
                 if hmon.is_invalid() {
                     return Err(CaptureError::Failed(Failure::Capture));
+                }
+                *last_region.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastRegion {
+                    monitor_raw: hmon.0 as isize,
+                    monitor_rect: selected.monitor_rect,
+                    local,
+                });
+                if let Some(img) = selected.frozen_crop {
+                    return Ok(img);
                 }
                 if selected.excluded_from_capture {
                     // Overlay windows were hidden from capture via
@@ -158,90 +434,7 @@ impl CaptureDevice for PlatformCapture {
                 } else {
                     std::thread::sleep(OVERLAY_HIDE_GRACE);
                 }
-
-                // Free-threaded WGC runs on its own thread so `collect_first_frame`
-                // enforces `CAPTURE_DEADLINE` and stops stalled sessions cleanly.
-                struct FirstFrame {
-                    tx: mpsc::Sender<FrameMessage>,
-                    local: crate::geometry::CaptureRect,
-                }
-                impl GraphicsCaptureApiHandler for FirstFrame {
-                    type Flags = (mpsc::Sender<FrameMessage>, crate::geometry::CaptureRect);
-                    type Error = Box<dyn std::error::Error + Send + Sync>;
-                    fn new(
-                        ctx: windows_capture::capture::Context<Self::Flags>,
-                    ) -> Result<Self, Self::Error> {
-                        let (tx, local) = ctx.flags;
-                        Ok(FirstFrame { tx, local })
-                    }
-                    fn on_frame_arrived(
-                        &mut self,
-                        frame: &mut Frame<'_>,
-                        capture_control: InternalCaptureControl,
-                    ) -> Result<(), Self::Error> {
-                        let buffer = frame.buffer()?;
-                        let width = buffer.width();
-                        let height = buffer.height();
-                        // Guard via pure preflight BEFORE touching/copying pixels.
-                        if !crate::geometry::region_preflight(width, height, self.local) {
-                            let _ = self.tx.send(Err(Failure::Capture));
-                            capture_control.stop();
-                            return Ok(());
-                        }
-                        let mut scratch = Vec::new();
-                        let nopad = buffer.as_nopadding_buffer(&mut scratch);
-                        let result =
-                            crate::geometry::crop_rgba_opaque(width, height, nopad, self.local)
-                                .map(|pixels| (self.local.width, self.local.height, pixels))
-                                .ok_or(Failure::Capture);
-                        let _ = self.tx.send(result);
-                        capture_control.stop();
-                        Ok(())
-                    }
-                    fn on_closed(&mut self) -> Result<(), Self::Error> {
-                        let _ = self.tx.send(Err(Failure::Capture));
-                        Ok(())
-                    }
-                }
-
-                let make_settings =
-                    |cursor: CursorCaptureSettings,
-                     border: DrawBorderSettings,
-                     tx: mpsc::Sender<FrameMessage>| {
-                        Settings::new(
-                            Monitor::from_raw_hmonitor(hmon.0),
-                            cursor,
-                            border,
-                            SecondaryWindowSettings::Default,
-                            MinimumUpdateIntervalSettings::Default,
-                            DirtyRegionSettings::Default,
-                            ColorFormat::Rgba8,
-                            (tx, local),
-                        )
-                    };
-                // Hide cursor & yellow capture border when supported; fall back
-                // to Default on older Windows builds that reject WithoutBorder.
-                let (tx, rx) = mpsc::channel::<FrameMessage>();
-                let (rx, control) = match FirstFrame::start_free_threaded(make_settings(
-                    CursorCaptureSettings::WithoutCursor,
-                    DrawBorderSettings::WithoutBorder,
-                    tx,
-                )) {
-                    Ok(control) => (rx, control),
-                    Err(_) => {
-                        let (tx_fb, rx_fb) = mpsc::channel::<FrameMessage>();
-                        let control = FirstFrame::start_free_threaded(make_settings(
-                            CursorCaptureSettings::Default,
-                            DrawBorderSettings::Default,
-                            tx_fb,
-                        ))
-                        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
-                        (rx_fb, control)
-                    }
-                };
-                collect_first_frame(rx, FRAME_CAPTURE_DEADLINE, local, move || {
-                    let _ = control.stop();
-                })
+                capture_monitor_crop_wgc(hmon, local, FRAME_CAPTURE_DEADLINE)
             })
             .await
             .map_err(|_| CaptureError::Failed(Failure::Capture))?
@@ -251,6 +444,268 @@ impl CaptureDevice for PlatformCapture {
             Err(CaptureError::Failed(Failure::Unsupported))
         }
     }
+}
+
+/// Pre-capture one RGBA8 frame per monitor via WGC for frozen-screen selection.
+/// Returns `None` if monitor enumeration or any monitor frame grab fails, so
+/// the overlay cleanly falls back to live dimming + post-selection WGC.
+#[cfg(target_os = "windows")]
+fn precapture_frozen_monitors() -> Option<Vec<crate::overlay_windows::FrozenMonitorFrame>> {
+    let monitors = crate::overlay_windows::enumerate_monitors().ok()?;
+    let mut frames = Vec::with_capacity(monitors.len());
+    for (hmon, rect) in monitors {
+        if rect.width == 0
+            || rect.height == 0
+            || rect.width > crate::geometry::MAX_FRAME_DIM
+            || rect.height > crate::geometry::MAX_FRAME_DIM
+            || u64::from(rect.width) * u64::from(rect.height) > crate::geometry::MAX_FRAME_PIXELS
+        {
+            return None;
+        }
+        let rgba = capture_monitor_full_frame_wgc(
+            hmon,
+            rect.width,
+            rect.height,
+            FROZEN_PRECAPTURE_DEADLINE,
+        )?;
+        frames.push(crate::overlay_windows::FrozenMonitorFrame {
+            monitor: hmon,
+            width: rect.width,
+            height: rect.height,
+            rgba,
+        });
+    }
+    Some(frames)
+}
+
+#[cfg(target_os = "windows")]
+fn capture_monitor_full_frame_wgc(
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    expected_w: u32,
+    expected_h: u32,
+    deadline: Duration,
+) -> Option<Vec<u8>> {
+    use std::sync::mpsc;
+    use windows_capture::{
+        capture::GraphicsCaptureApiHandler,
+        frame::Frame,
+        graphics_capture_api::InternalCaptureControl,
+        monitor::Monitor,
+        settings::{
+            ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+            MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        },
+    };
+
+    struct FullFrame {
+        tx: mpsc::Sender<FrameMessage>,
+        expected_w: u32,
+        expected_h: u32,
+    }
+    impl GraphicsCaptureApiHandler for FullFrame {
+        type Flags = (mpsc::Sender<FrameMessage>, u32, u32);
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+        fn new(ctx: windows_capture::capture::Context<Self::Flags>) -> Result<Self, Self::Error> {
+            let (tx, expected_w, expected_h) = ctx.flags;
+            Ok(FullFrame {
+                tx,
+                expected_w,
+                expected_h,
+            })
+        }
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame<'_>,
+            capture_control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            let buffer = frame.buffer()?;
+            let width = buffer.width();
+            let height = buffer.height();
+            if width != self.expected_w
+                || height != self.expected_h
+                || width == 0
+                || height == 0
+                || width > crate::geometry::MAX_FRAME_DIM
+                || height > crate::geometry::MAX_FRAME_DIM
+                || u64::from(width) * u64::from(height) > crate::geometry::MAX_FRAME_PIXELS
+            {
+                let _ = self.tx.send(Err(Failure::Capture));
+                capture_control.stop();
+                return Ok(());
+            }
+            let mut scratch = Vec::new();
+            let nopad = buffer.as_nopadding_buffer(&mut scratch);
+            let expected_bytes = (width as usize) * (height as usize) * 4;
+            let result = if nopad.len() == expected_bytes {
+                Ok((width, height, nopad.to_vec()))
+            } else {
+                Err(Failure::Capture)
+            };
+            let _ = self.tx.send(result);
+            capture_control.stop();
+            Ok(())
+        }
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            let _ = self.tx.send(Err(Failure::Capture));
+            Ok(())
+        }
+    }
+
+    let make_settings = |cursor: CursorCaptureSettings,
+                         border: DrawBorderSettings,
+                         tx: mpsc::Sender<FrameMessage>| {
+        Settings::new(
+            Monitor::from_raw_hmonitor(hmon.0),
+            cursor,
+            border,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Rgba8,
+            (tx, expected_w, expected_h),
+        )
+    };
+    let (tx, rx) = mpsc::channel::<FrameMessage>();
+    let (rx, control) = match FullFrame::start_free_threaded(make_settings(
+        CursorCaptureSettings::WithoutCursor,
+        DrawBorderSettings::WithoutBorder,
+        tx,
+    )) {
+        Ok(control) => (rx, control),
+        Err(_) => {
+            let (tx_fb, rx_fb) = mpsc::channel::<FrameMessage>();
+            let control = FullFrame::start_free_threaded(make_settings(
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                tx_fb,
+            ))
+            .ok()?;
+            (rx_fb, control)
+        }
+    };
+    let raw = rx.recv_timeout(deadline);
+    if matches!(raw, Err(mpsc::RecvTimeoutError::Timeout)) {
+        let stopper = std::thread::spawn(move || {
+            let _ = control.stop();
+        });
+        let stopped_at = std::time::Instant::now();
+        while !stopper.is_finished() && stopped_at.elapsed() < STOP_DETACH_WINDOW {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if stopper.is_finished() {
+            let _ = stopper.join();
+        }
+        return None;
+    }
+    let _ = control.stop();
+    let (w, h, pixels) = map_frame_recv(raw).ok()?;
+    if w == expected_w
+        && h == expected_h
+        && pixels.len() == (expected_w as usize) * (expected_h as usize) * 4
+    {
+        Some(pixels)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_monitor_crop_wgc(
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    local: crate::geometry::CaptureRect,
+    deadline: Duration,
+) -> Result<CapturedImage, CaptureError> {
+    use std::sync::mpsc;
+    use windows_capture::{
+        capture::GraphicsCaptureApiHandler,
+        frame::Frame,
+        graphics_capture_api::InternalCaptureControl,
+        monitor::Monitor,
+        settings::{
+            ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+            MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        },
+    };
+
+    // Free-threaded WGC runs on its own thread so `collect_first_frame`
+    // enforces `deadline` and stops stalled sessions cleanly.
+    struct FirstFrame {
+        tx: mpsc::Sender<FrameMessage>,
+        local: crate::geometry::CaptureRect,
+    }
+    impl GraphicsCaptureApiHandler for FirstFrame {
+        type Flags = (mpsc::Sender<FrameMessage>, crate::geometry::CaptureRect);
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+        fn new(ctx: windows_capture::capture::Context<Self::Flags>) -> Result<Self, Self::Error> {
+            let (tx, local) = ctx.flags;
+            Ok(FirstFrame { tx, local })
+        }
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame<'_>,
+            capture_control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            let buffer = frame.buffer()?;
+            let width = buffer.width();
+            let height = buffer.height();
+            // Guard via pure preflight BEFORE touching/copying pixels.
+            if !crate::geometry::region_preflight(width, height, self.local) {
+                let _ = self.tx.send(Err(Failure::Capture));
+                capture_control.stop();
+                return Ok(());
+            }
+            let mut scratch = Vec::new();
+            let nopad = buffer.as_nopadding_buffer(&mut scratch);
+            let result = crate::geometry::crop_rgba_opaque(width, height, nopad, self.local)
+                .map(|pixels| (self.local.width, self.local.height, pixels))
+                .ok_or(Failure::Capture);
+            let _ = self.tx.send(result);
+            capture_control.stop();
+            Ok(())
+        }
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            let _ = self.tx.send(Err(Failure::Capture));
+            Ok(())
+        }
+    }
+
+    let make_settings = |cursor: CursorCaptureSettings,
+                         border: DrawBorderSettings,
+                         tx: mpsc::Sender<FrameMessage>| {
+        Settings::new(
+            Monitor::from_raw_hmonitor(hmon.0),
+            cursor,
+            border,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Rgba8,
+            (tx, local),
+        )
+    };
+    // Hide cursor & yellow capture border when supported; fall back
+    // to Default on older Windows builds that reject WithoutBorder.
+    let (tx, rx) = mpsc::channel::<FrameMessage>();
+    let (rx, control) = match FirstFrame::start_free_threaded(make_settings(
+        CursorCaptureSettings::WithoutCursor,
+        DrawBorderSettings::WithoutBorder,
+        tx,
+    )) {
+        Ok(control) => (rx, control),
+        Err(_) => {
+            let (tx_fb, rx_fb) = mpsc::channel::<FrameMessage>();
+            let control = FirstFrame::start_free_threaded(make_settings(
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                tx_fb,
+            ))
+            .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+            (rx_fb, control)
+        }
+    };
+    collect_first_frame(rx, deadline, local, move || {
+        let _ = control.stop();
+    })
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -531,21 +986,34 @@ fn parse_portal_response(stdout: &str) -> Result<PathBuf, CaptureError> {
 }
 
 #[cfg(target_os = "linux")]
-fn capture_linux_png() -> Result<Vec<u8>, CaptureError> {
+fn capture_linux_png(
+    last_region: &std::sync::Mutex<Option<LastRegion>>,
+) -> Result<Vec<u8>, CaptureError> {
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     let x11 = std::env::var("DISPLAY").ok();
     match select_linux_backend(wayland.as_deref(), x11.as_deref()) {
         Some(LinuxBackend::WlrootsThenPortal) => {
-            match capture_via_pipe(FRAME_CAPTURE_DEADLINE, || {
+            let mut chosen_geometry: Option<String> = None;
+            let wlroots_result = capture_via_pipe(FRAME_CAPTURE_DEADLINE, || {
                 // slurp prints the selected region as "x,y WxH" on stdout.
                 // grim -g captures exactly that region; "-" makes it write
                 // the PNG to stdout, so no capture file ever exists.
                 let geometry = slurp_geometry()?;
+                chosen_geometry = Some(geometry.clone());
                 let mut cmd = std::process::Command::new("grim");
                 cmd.args(["-g", &geometry, "-t", "png", "-"]);
                 Ok::<std::process::Command, CaptureError>(cmd)
-            }) {
-                Ok(bytes) => Ok(bytes),
+            });
+            match wlroots_result {
+                Ok(bytes) => {
+                    if let Some(geometry) = chosen_geometry {
+                        *last_region.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastRegion {
+                            geometry,
+                            wayland_display: wayland,
+                        });
+                    }
+                    Ok(bytes)
+                }
                 // Do not show a second picker if the user explicitly cancelled
                 // or timed out, or if grim produced malformed PNG bytes.
                 Err(CaptureError::Cancelled) => Err(CaptureError::Cancelled),
@@ -571,6 +1039,61 @@ fn capture_linux_png() -> Result<Vec<u8>, CaptureError> {
         ),
         None => Err(CaptureError::Failed(Failure::Capture)),
     }
+}
+
+/// Pipe UTF-8 text into a clipboard helper command (`wl-copy`) via stdin
+/// (never via argv so recognized text never appears in `/proc/<pid>/cmdline`),
+/// bounding execution by `deadline` with kill-and-reap cleanup.
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn write_clipboard_command(
+    mut cmd: std::process::Command,
+    text: &str,
+    deadline: Duration,
+) -> Result<(), Failure> {
+    use std::{io::Write, process::Stdio, thread, time::Instant};
+    let mut child = ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Failure::Clipboard)?,
+    );
+    if let Some(mut stdin) = child.0.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|_| Failure::Clipboard)?;
+        // Drop stdin immediately so wl-copy sees EOF and forks/exits.
+    }
+    let start = Instant::now();
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break status,
+            Err(_) => return Err(Failure::Clipboard),
+            Ok(None) if start.elapsed() >= deadline => {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                return Err(Failure::Clipboard);
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    drop(child);
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Failure::Clipboard)
+    }
+}
+
+/// Wayland clipboard fallback via `wl-copy` when `arboard` fails (for example
+/// on compositors without `ext-data-control` or when primary selection ownership
+/// drops). Writes UTF-8 text via stdin only so recognized text never enters argv.
+#[cfg(target_os = "linux")]
+pub fn write_clipboard_wl_copy(text: &str) -> Result<(), Failure> {
+    let mut cmd = std::process::Command::new("wl-copy");
+    cmd.args(["--type", "text/plain;charset=utf-8"]);
+    write_clipboard_command(cmd, text, Duration::from_secs(5))
 }
 
 /// Open, validate, read, and ONLY THEN unlink a portal-returned screenshot
@@ -887,7 +1410,7 @@ fn run_slurp_command(
 #[cfg(target_os = "linux")]
 fn slurp_geometry() -> Result<String, CaptureError> {
     let mut cmd = std::process::Command::new("slurp");
-    cmd.args(["-f", "%x,%y %wx%h"]);
+    cmd.args(["-d", "-f", "%x,%y %wx%h"]);
     run_slurp_command(cmd, OVERLAY_SELECT_TIMEOUT)
 }
 
@@ -1620,6 +2143,37 @@ mod tests {
             Err(CaptureError::Cancelled)
         ));
     }
+
+    #[test]
+    fn write_clipboard_command_pipes_stdin_and_handles_failure_and_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let out_file = root.path().join("clip.txt");
+        let mut ok_cmd = std::process::Command::new("/usr/bin/perl");
+        ok_cmd
+            .arg("-e")
+            .arg("local $/; my $in = <STDIN>; open(my $f, '>', $ARGV[0]) or die; print $f $in; close $f;")
+            .arg(&out_file);
+        write_clipboard_command(ok_cmd, "hello\nutf8 ✓", Duration::from_secs(5)).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hello\nutf8 ✓");
+
+        // Non-zero exit maps to Failure::Clipboard.
+        assert_eq!(
+            write_clipboard_command(
+                std::process::Command::new("/usr/bin/false"),
+                "x",
+                Duration::from_secs(5),
+            ),
+            Err(Failure::Clipboard)
+        );
+
+        // Hung helper is killed/reaped at deadline and maps to Failure::Clipboard.
+        let mut hang_cmd = std::process::Command::new("/usr/bin/perl");
+        hang_cmd.arg("-e").arg("select(undef,undef,undef,10);");
+        assert_eq!(
+            write_clipboard_command(hang_cmd, "x", Duration::from_millis(60)),
+            Err(Failure::Clipboard)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1856,5 +2410,61 @@ mod cross_platform_tests {
         assert!(FRAME_CAPTURE_DEADLINE > Duration::ZERO);
         assert!(FRAME_CAPTURE_DEADLINE < OVERLAY_SELECT_TIMEOUT);
         assert!(OVERLAY_SELECT_TIMEOUT < CAPTURE_DEADLINE);
+    }
+
+    #[test]
+    fn linux_capture_diagnostics_reports_session_backend_and_hints() {
+        let wlroots = linux_capture_diagnostics_with(Some("wayland-0"), None, |t| {
+            matches!(t, "slurp" | "grim" | "wl-copy")
+        });
+        assert_eq!(wlroots.session, "wayland");
+        assert_eq!(wlroots.backend, "wlroots (slurp + grim)");
+        assert_eq!(wlroots.missing_hint, None);
+        assert_eq!(wlroots.available_tools, vec!["slurp", "grim", "wl-copy"]);
+
+        let portal =
+            linux_capture_diagnostics_with(Some("wayland-1"), Some(":0"), |t| t == "python3");
+        assert_eq!(portal.session, "wayland");
+        assert_eq!(portal.backend, "xdg-desktop-portal (python3-gi)");
+        assert!(portal.missing_hint.is_some());
+
+        let x11_ok = linux_capture_diagnostics_with(None, Some(":0"), |t| t == "maim");
+        assert_eq!(x11_ok.session, "x11");
+        assert_eq!(x11_ok.backend, "x11 (maim)");
+        assert_eq!(x11_ok.missing_hint, None);
+
+        let x11_missing = linux_capture_diagnostics_with(None, Some(":0"), |_| false);
+        assert_eq!(x11_missing.session, "x11");
+        assert_eq!(x11_missing.backend, "none");
+        assert!(x11_missing.missing_hint.is_some());
+
+        let headless = linux_capture_diagnostics_with(None, None, |_| true);
+        assert_eq!(headless.session, "none");
+        assert_eq!(headless.backend, "none");
+        assert!(headless.missing_hint.is_some());
+    }
+
+    #[test]
+    fn command_on_path_in_finds_executable_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-slurp");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Non-executable file must not match on Unix.
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!command_on_path_in(
+                "fake-slurp",
+                Some(dir.path().as_os_str())
+            ));
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(command_on_path_in(
+            "fake-slurp",
+            Some(dir.path().as_os_str())
+        ));
+        assert!(!command_on_path_in("missing", Some(dir.path().as_os_str())));
+        assert!(!command_on_path_in("fake-slurp", None));
     }
 }

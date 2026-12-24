@@ -311,10 +311,18 @@ async fn unix_socket_rejects_malformed_and_oversized_requests_without_dispatch()
     let mut server = TestServer::start(root.path(), handler.clone());
     let sock_path = root.path().join("cli.sock");
 
-    let oversized = vec![b'A'; 128];
+    let oversized = vec![b'A'; ipc::MAX_REQUEST_BYTES + 128];
     for (is_oversized, payload) in [
         (false, b"--quit\n".as_slice()),
         (false, b"--capture-ocr\n--engine=remote".as_slice()),
+        (
+            false,
+            br#"{"action":"capture","overrides":{"engine":"remote"}}"#.as_slice(),
+        ),
+        (
+            false,
+            br#"{"action":"capture","unknown_top":true}"#.as_slice(),
+        ),
         (true, oversized.as_slice()),
     ] {
         let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
@@ -526,6 +534,138 @@ async fn ipc_blocks_capture_only_during_install_swap_and_allows_during_download(
         .unwrap();
     assert_eq!(after_fail.status, Status::Copied);
     assert_eq!(clip.writes.lock().unwrap().len(), 2);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_json_ipc_supports_overrides_opt_in_text_and_rejects_unknown_fields() {
+    struct RichHandler {
+        pipeline: Arc<Pipeline>,
+    }
+
+    #[async_trait]
+    impl ipc::RequestHandler for RichHandler {
+        async fn capture(&self) -> Outcome {
+            let options = RecognizeOptions::new("en-US");
+            self.pipeline.run_with_options(&options, false, &()).await
+        }
+
+        async fn handle(&self, req: ipc::IpcRequest) -> ipc::IpcResponse {
+            match req {
+                ipc::IpcRequest::Capture {
+                    overrides,
+                    return_text,
+                } => {
+                    let mut opts =
+                        RecognizeOptions::new(overrides.language.unwrap_or_else(|| "en-US".into()));
+                    opts.code_mode = overrides.code_mode.unwrap_or(false);
+                    opts.table_mode = overrides.table_mode.unwrap_or(false);
+                    let collapse = overrides.collapse_line_breaks.unwrap_or(false);
+                    let reflow = overrides.smart_reflow.unwrap_or(false);
+                    let append = overrides.append.unwrap_or(false);
+                    let write_clip = overrides.write_clipboard.unwrap_or(true);
+                    let (outcome, text) = self
+                        .pipeline
+                        .run_capture_with_overrides(opts, collapse, reflow, append, write_clip, &())
+                        .await;
+                    ipc::IpcResponse {
+                        outcome,
+                        text: if return_text { text } else { None },
+                        languages: None,
+                        status_info: None,
+                    }
+                }
+                ipc::IpcRequest::ListLanguages => ipc::IpcResponse {
+                    outcome: Outcome::new(Status::Copied),
+                    text: None,
+                    languages: Some(vec!["en-US".into(), "fr-FR".into()]),
+                    status_info: None,
+                },
+                ipc::IpcRequest::Status => ipc::IpcResponse {
+                    outcome: Outcome::new(Status::Copied),
+                    text: None,
+                    languages: None,
+                    status_info: Some(ipc::IpcStatusInfo {
+                        version: "0.9.0".into(),
+                        engine: EngineId::current_platform(),
+                        language: "en-US".into(),
+                        hotkey: "Cmd+Alt+X".into(),
+                        hotkey_active: true,
+                        shortcuts_paused: false,
+                        permission_granted: true,
+                        ipc_bound: true,
+                        is_wayland: false,
+                        supports_repeat_region: false,
+                        last_status: None,
+                    }),
+                },
+                _ => ipc::IpcResponse::failed(Failure::Unsupported),
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let clip = Arc::new(Clip {
+        fail: false,
+        writes: Mutex::new(vec![]),
+    });
+    let pipeline = Arc::new(Pipeline::new(
+        Arc::new(Capture::ok()),
+        Arc::new(StaticEngine {
+            text: "hello\nworld",
+            confidence: Some(0.95),
+        }),
+        clip.clone(),
+    ));
+    let mut server = TestServer::start(root.path(), Arc::new(RichHandler { pipeline }));
+
+    // 1. Default legacy `--capture-ocr` omits text and writes clipboard.
+    let p = root.path().to_owned();
+    let legacy = tokio::task::spawn_blocking(move || run_client(&p))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status, Status::Copied);
+    assert_eq!(clip.writes.lock().unwrap().as_slice(), ["hello\nworld"]);
+
+    // 2. Typed JSON with collapse + no-clipboard + return_text returns text without touching clipboard.
+    let p = root.path().to_owned();
+    let req = ipc::IpcRequest::Capture {
+        overrides: ipc::IpcCaptureOverrides {
+            collapse_line_breaks: Some(true),
+            write_clipboard: Some(false),
+            ..ipc::IpcCaptureOverrides::default()
+        },
+        return_text: true,
+    };
+    let resp = tokio::task::spawn_blocking(move || ipc::send_request(&p, &req))
+        .await
+        .unwrap();
+    assert_eq!(resp.outcome.status, Status::Copied);
+    assert_eq!(resp.text.as_deref(), Some("hello world"));
+    assert_eq!(clip.writes.lock().unwrap().len(), 1);
+
+    // 3. Status and ListLanguages return typed diagnostics/languages.
+    let p = root.path().to_owned();
+    let status_resp =
+        tokio::task::spawn_blocking(move || ipc::send_request(&p, &ipc::IpcRequest::Status))
+            .await
+            .unwrap();
+    assert_eq!(status_resp.outcome.status, Status::Copied);
+    assert_eq!(
+        status_resp.status_info.as_ref().map(|s| s.version.as_str()),
+        Some("0.9.0")
+    );
+
+    let p = root.path().to_owned();
+    let langs_resp =
+        tokio::task::spawn_blocking(move || ipc::send_request(&p, &ipc::IpcRequest::ListLanguages))
+            .await
+            .unwrap();
+    assert_eq!(
+        langs_resp.languages,
+        Some(vec!["en-US".to_owned(), "fr-FR".to_owned()])
+    );
 
     server.shutdown().await;
 }

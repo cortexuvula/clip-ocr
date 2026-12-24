@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+#
+# Windows Package Manager (Winget) manifest template for ClipOCR
+#
+# How to publish / update on release:
+#   1. Download SHA256SUMS.txt from:
+#        https://github.com/cortexuvula/clip-ocr/releases/download/v<VERSION>/SHA256SUMS.txt
+#   2. Replace `PackageVersion`, `InstallerUrl`, `ReleaseDate`, and `InstallerSha256`
+#      with the uppercase SHA-256 digest of `ClipOCR_<VERSION>_x64-setup.exe`.
+#   3. Validate with: `winget validate --manifest packaging/winget/ClipOCR.ClipOCR.yaml`
+#   4. Submit via `wingetcreate update` or PR to `microsoft/winget-pkgs` under
+#      `manifests/c/ClipOCR/ClipOCR/<VERSION>/`.
+
+PackageIdentifier: ClipOCR.ClipOCR
+PackageVersion: 0.9.0
+PackageLocale: en-US
+Publisher: ClipOCR
+PublisherUrl: https://clipocr.ca
+PublisherSupportUrl: https://github.com/cortexuvula/clip-ocr/issues
+PackageName: ClipOCR
+PackageUrl: https://clipocr.ca
+License: MIT
+LicenseUrl: https://github.com/cortexuvula/clip-ocr/blob/main/LICENSE
+ShortDescription: Private, on-device screen text recognition utility
+Description: >-
+  ClipOCR is a standalone tray utility that captures a selected screen region,
+  clipboard image, or local image file, runs on-device OCR via Windows.Media.Ocr,
+  and copies recognized text directly to the clipboard with zero accounts,
+  remote OCR, or telemetry.
+Tags:
+  - ocr
+  - screenshot
+  - clipboard
+  - privacy
+  - offline
+  - utility
+ReleaseNotesUrl: https://github.com/cortexuvula/clip-ocr/releases/tag/v0.9.0
+Installers:
+  - Architecture: x64
+    InstallerType: nullsoft
+    Scope: user
+    InstallerUrl: https://github.com/cortexuvula/clip-ocr/releases/download/v0.9.0/ClipOCR_0.9.0_x64-setup.exe
+    InstallerSha256: REPLACE_WITH_UPPERCASE_SHA256_OF_X64_SETUP_EXE
+    InstallerSwitches:
+      Silent: /S
+      SilentWithProgress: /S
+    UpgradeBehavior: install
+    ReleaseDate: 2026-12-24
+ManifestType: singleton
+ManifestVersion: 1.6.0

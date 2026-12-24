@@ -2,8 +2,18 @@ pub use crate::core::EngineId;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub const DEFAULT_HOTKEY: &str = "CmdOrCtrl+Alt+X";
+pub const MAX_CONFIG_BYTES: usize = 16_384;
+pub const DEFAULT_PILL_DURATION_MS: u32 = 1800;
+pub const MIN_PILL_DURATION_MS: u32 = 500;
+pub const MAX_PILL_DURATION_MS: u32 = 10_000;
 fn default_min_confidence() -> f32 {
     crate::core::DEFAULT_MIN_CONFIDENCE
+}
+fn default_true() -> bool {
+    true
+}
+fn default_pill_duration_ms() -> u32 {
+    DEFAULT_PILL_DURATION_MS
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -16,11 +26,47 @@ pub struct Config {
     #[serde(default = "default_min_confidence")]
     pub min_confidence: f32,
     pub collapse_line_breaks: bool,
+    #[serde(default)]
+    pub code_mode: bool,
+    #[serde(default)]
+    pub smart_reflow: bool,
+    #[serde(default)]
+    pub table_mode: bool,
+    #[serde(default)]
+    pub append_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_detect_language: bool,
+    #[serde(default)]
+    pub hotkey_alt_lines: String,
+    #[serde(default)]
+    pub hotkey_append: String,
+    #[serde(default)]
+    pub hotkey_clipboard_image: String,
+    #[serde(default)]
+    pub hotkey_repeat_region: String,
+    #[serde(default)]
+    pub review_before_copy: bool,
+    #[serde(default)]
+    pub pill_preview: bool,
+    #[serde(default)]
+    pub session_history: bool,
+    #[serde(default)]
+    pub sound_feedback: bool,
+    #[serde(default = "default_true")]
+    pub pill_enabled: bool,
+    #[serde(default = "default_pill_duration_ms")]
+    pub pill_duration_ms: u32,
+    #[serde(default)]
+    pub monochrome_tray_icon: bool,
     pub launch_at_login: bool,
     /// Opt-in automatic update checks (default OFF: no request is ever
     /// made unless the user enables this or clicks Check for updates).
     #[serde(default)]
     pub update_checks: bool,
+    #[serde(default)]
+    pub update_channel: crate::update::UpdateChannel,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 pub fn default_engine() -> EngineId {
     EngineId::current_platform()
@@ -42,8 +88,26 @@ impl Default for Config {
             secondary_languages: Vec::new(),
             min_confidence: default_min_confidence(),
             collapse_line_breaks: false,
+            code_mode: false,
+            smart_reflow: false,
+            table_mode: false,
+            append_mode: false,
+            auto_detect_language: true,
+            hotkey_alt_lines: String::new(),
+            hotkey_append: String::new(),
+            hotkey_clipboard_image: String::new(),
+            hotkey_repeat_region: String::new(),
+            review_before_copy: false,
+            pill_preview: false,
+            session_history: false,
+            sound_feedback: false,
+            pill_enabled: true,
+            pill_duration_ms: DEFAULT_PILL_DURATION_MS,
+            monochrome_tray_icon: false,
             launch_at_login: false,
             update_checks: false,
+            update_channel: crate::update::UpdateChannel::Stable,
+            onboarding_completed: false,
         }
     }
 }
@@ -91,17 +155,21 @@ pub fn display_hotkey(s: &str) -> String {
         .collect::<Vec<_>>()
         .join("+")
 }
-pub fn validate_hotkey(s: &str) -> Result<(), String> {
+pub fn parse_hotkey(s: &str) -> Result<tauri_plugin_global_shortcut::Shortcut, String> {
     use std::str::FromStr;
-    let shortcut = tauri_plugin_global_shortcut::Shortcut::from_str(resolve_hotkey(s))
-        .map_err(|_| "Invalid hotkey; use e.g. CmdOrCtrl+Alt+O".to_owned())?;
+    let trimmed = s.trim();
+    let shortcut = tauri_plugin_global_shortcut::Shortcut::from_str(trimmed)
+        .map_err(|_| "Invalid hotkey; use e.g. CmdOrCtrl+Alt+X".to_owned())?;
     if shortcut.mods.is_empty() {
         return Err(
-            "Hotkey must include a modifier (Ctrl, Alt, Shift, or Cmd); use e.g. CmdOrCtrl+Alt+O"
+            "Hotkey must include a modifier (Ctrl, Alt, Shift, or Cmd); use e.g. CmdOrCtrl+Alt+X"
                 .into(),
         );
     }
-    Ok(())
+    Ok(shortcut)
+}
+pub fn validate_hotkey(s: &str) -> Result<(), String> {
+    parse_hotkey(resolve_hotkey(s)).map(|_| ())
 }
 #[cfg(any(target_os = "windows", test))]
 fn winrt_default_fallback(language: &str, languages: &[String]) -> bool {
@@ -145,6 +213,16 @@ fn is_supported_language(language: &str, engine: EngineId, languages: &[String])
 }
 
 impl Config {
+    pub fn to_recognize_options(&self) -> crate::core::RecognizeOptions {
+        crate::core::RecognizeOptions {
+            language: self.language.clone(),
+            secondary_languages: self.secondary_languages.clone(),
+            min_confidence: self.min_confidence,
+            code_mode: self.code_mode,
+            table_mode: self.table_mode,
+            auto_detect_language: self.auto_detect_language,
+        }
+    }
     /// Canonicalize `self.language` (and `self.secondary_languages`) in-memory to
     /// installed entries in `languages` so Settings always displays a valid option
     /// (e.g., Linux BCP-47/short tag -> installed stem, Windows `"en-US"` fallback
@@ -157,18 +235,12 @@ impl Config {
                 changed = true;
             }
         }
-        let mut resolved_secondary = if self.engine == EngineId::WinRt {
-            Vec::new()
-        } else {
-            Vec::with_capacity(self.secondary_languages.len())
-        };
-        if self.engine != EngineId::WinRt {
-            for raw in &self.secondary_languages {
-                let entry = canonical_language(raw, self.engine, languages, false)
-                    .unwrap_or_else(|| raw.clone());
-                if entry != self.language && !resolved_secondary.contains(&entry) {
-                    resolved_secondary.push(entry);
-                }
+        let mut resolved_secondary = Vec::with_capacity(self.secondary_languages.len());
+        for raw in &self.secondary_languages {
+            let entry = canonical_language(raw, self.engine, languages, false)
+                .unwrap_or_else(|| raw.clone());
+            if entry != self.language && !resolved_secondary.contains(&entry) {
+                resolved_secondary.push(entry);
             }
         }
         if resolved_secondary != self.secondary_languages {
@@ -178,7 +250,24 @@ impl Config {
         changed
     }
     pub fn validate(&self, languages: &[String]) -> Result<(), String> {
-        validate_hotkey(&self.hotkey)?;
+        let primary = parse_hotkey(resolve_hotkey(&self.hotkey))?;
+        let mut seen_hotkeys = vec![primary];
+        for secondary in [
+            &self.hotkey_alt_lines,
+            &self.hotkey_append,
+            &self.hotkey_clipboard_image,
+            &self.hotkey_repeat_region,
+        ] {
+            let trimmed = secondary.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sc = parse_hotkey(trimmed)?;
+            if seen_hotkeys.contains(&sc) {
+                return Err("Duplicate hotkey; each shortcut must be unique".into());
+            }
+            seen_hotkeys.push(sc);
+        }
         let shipped = match self.engine {
             EngineId::MacVision => cfg!(target_os = "macos"),
             EngineId::Tesseract => cfg!(target_os = "linux"),
@@ -190,19 +279,44 @@ impl Config {
         if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
             return Err("Minimum confidence must be between 0.0 and 1.0".into());
         }
+        if !(MIN_PILL_DURATION_MS..=MAX_PILL_DURATION_MS).contains(&self.pill_duration_ms) {
+            return Err(format!(
+                "Status pill duration must be between {MIN_PILL_DURATION_MS} and {MAX_PILL_DURATION_MS} ms"
+            ));
+        }
         if !is_supported_language(&self.language, self.engine, languages) {
             return Err("Language is not supported by this platform's OCR engine".into());
         }
-        if self.engine != EngineId::WinRt {
-            for lang in &self.secondary_languages {
-                if canonical_language(lang, self.engine, languages, false).is_none() {
-                    return Err(
-                        "Secondary language is not supported by this platform's OCR engine".into(),
-                    );
-                }
+        for lang in &self.secondary_languages {
+            if canonical_language(lang, self.engine, languages, false).is_none() {
+                return Err(
+                    "Secondary language is not supported by this platform's OCR engine".into(),
+                );
             }
         }
         Ok(())
+    }
+    pub fn export_toml(&self) -> Result<String, String> {
+        let text = toml::to_string_pretty(self).map_err(|_| "Cannot serialize settings")?;
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err("Config is too large".into());
+        }
+        Ok(text)
+    }
+    pub fn import_toml(raw: &str, languages: &[String]) -> Result<Self, String> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err("Config is too large".into());
+        }
+        let mut cfg: Self = toml::from_str(raw)
+            .map_err(|_| "Invalid config.toml (offline engine allowlist enforced)".to_owned())?;
+        cfg.hotkey = resolve_hotkey(&cfg.hotkey).to_owned();
+        cfg.hotkey_alt_lines = cfg.hotkey_alt_lines.trim().to_owned();
+        cfg.hotkey_append = cfg.hotkey_append.trim().to_owned();
+        cfg.hotkey_clipboard_image = cfg.hotkey_clipboard_image.trim().to_owned();
+        cfg.hotkey_repeat_region = cfg.hotkey_repeat_region.trim().to_owned();
+        cfg.resolve_language(languages);
+        cfg.validate(languages)?;
+        Ok(cfg)
     }
     pub fn load(root: &Path) -> Result<Self, String> {
         use std::io::Read;
@@ -241,10 +355,10 @@ impl Config {
                     return Err("Cannot read config.toml".into());
                 }
                 let mut bytes = Vec::new();
-                file.take(16_385)
+                file.take(MAX_CONFIG_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(|_| "Cannot read config.toml")?;
-                if bytes.len() > 16_384 {
+                if bytes.len() > MAX_CONFIG_BYTES {
                     return Err("Config is too large".into());
                 }
                 let text = String::from_utf8(bytes).map_err(|_| "Cannot read config.toml")?;
@@ -484,14 +598,10 @@ mod tests {
         };
         assert!(c.validate(&installed).is_ok());
         assert!(c.resolve_language(&installed));
-        if cfg!(target_os = "windows") {
-            assert!(c.secondary_languages.is_empty());
-        } else {
-            assert_eq!(
-                c.secondary_languages,
-                vec!["fr-FR".to_owned(), "de-DE".to_owned()]
-            );
-        }
+        assert_eq!(
+            c.secondary_languages,
+            vec!["fr-FR".to_owned(), "de-DE".to_owned()]
+        );
         assert!(!c.resolve_language(&installed));
 
         for bad_conf in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
@@ -505,25 +615,152 @@ mod tests {
             secondary_languages: vec!["xx-INVALID".to_owned()],
             ..c
         };
-        if cfg!(target_os = "windows") {
-            assert!(bad_secondary.validate(&installed).is_ok());
-        } else {
-            assert!(bad_secondary.validate(&installed).is_err());
-        }
+        assert!(bad_secondary.validate(&installed).is_err());
     }
 
     #[test]
-    fn winrt_resolve_language_clears_secondary_languages() {
+    fn winrt_resolve_language_deduplicates_secondary_languages() {
         let installed = vec!["en-US".to_owned(), "de-DE".to_owned()];
         let mut c = Config {
             engine: EngineId::WinRt,
             language: "en-US".into(),
-            secondary_languages: vec!["xx-INVALID".into(), "de-DE".into()],
+            secondary_languages: vec!["en-US".into(), "de-DE".into(), "de-DE".into()],
             ..Config::default()
         };
         assert!(c.resolve_language(&installed));
-        assert!(c.secondary_languages.is_empty());
+        assert_eq!(c.secondary_languages, vec!["de-DE".to_owned()]);
         assert!(!c.resolve_language(&installed));
+    }
+
+    #[test]
+    fn v08_config_deserializes_with_v09_defaults() {
+        let legacy = format!(
+            "hotkey = \"CmdOrCtrl+Alt+X\"\nengine = {:?}\nlanguage = {:?}\ncollapse_line_breaks = false\nlaunch_at_login = false\n",
+            match default_engine() {
+                EngineId::MacVision => "macVision",
+                EngineId::Tesseract => "Tesseract",
+                EngineId::WinRt => "WinRT",
+            },
+            default_language(),
+        );
+        let cfg: Config = toml::from_str(&legacy).unwrap();
+        assert!(!cfg.code_mode);
+        assert!(!cfg.smart_reflow);
+        assert!(!cfg.table_mode);
+        assert!(!cfg.append_mode);
+        assert!(cfg.auto_detect_language);
+        assert!(cfg.hotkey_alt_lines.is_empty());
+        assert!(cfg.hotkey_append.is_empty());
+        assert!(cfg.hotkey_clipboard_image.is_empty());
+        assert!(cfg.hotkey_repeat_region.is_empty());
+        assert!(!cfg.review_before_copy);
+        assert!(!cfg.pill_preview);
+        assert!(!cfg.session_history);
+        assert!(!cfg.sound_feedback);
+        assert!(cfg.pill_enabled);
+        assert_eq!(cfg.pill_duration_ms, DEFAULT_PILL_DURATION_MS);
+        assert!(!cfg.monochrome_tray_icon);
+        assert_eq!(cfg.update_channel, crate::update::UpdateChannel::Stable);
+        assert!(!cfg.onboarding_completed);
+    }
+
+    #[test]
+    fn hotkey_error_mentions_default_x_and_validates_secondary_and_duplicates() {
+        let err = validate_hotkey("X").unwrap_err();
+        assert!(err.contains("CmdOrCtrl+Alt+X"));
+        assert!(!err.contains("CmdOrCtrl+Alt+O"));
+        let err_bad = validate_hotkey("not a shortcut").unwrap_err();
+        assert!(err_bad.contains("CmdOrCtrl+Alt+X"));
+
+        let installed = vec![default_language()];
+        // Distinct valid secondary hotkeys pass.
+        let valid = Config {
+            hotkey_alt_lines: "CmdOrCtrl+Shift+X".into(),
+            hotkey_append: "CmdOrCtrl+Alt+A".into(),
+            hotkey_clipboard_image: "CmdOrCtrl+Alt+V".into(),
+            hotkey_repeat_region: "CmdOrCtrl+Alt+R".into(),
+            ..Config::default()
+        };
+        assert!(valid.validate(&installed).is_ok());
+
+        // Invalid secondary hotkey fails.
+        let bad_secondary = Config {
+            hotkey_append: "A".into(),
+            ..Config::default()
+        };
+        assert!(bad_secondary.validate(&installed).is_err());
+
+        // Duplicate with primary fails.
+        let dup_primary = Config {
+            hotkey_alt_lines: DEFAULT_HOTKEY.into(),
+            ..Config::default()
+        };
+        assert!(dup_primary.validate(&installed).is_err());
+
+        // Duplicate between two secondary hotkeys fails (even with different case/whitespace).
+        let dup_secondary = Config {
+            hotkey_append: "Ctrl+Shift+A".into(),
+            hotkey_repeat_region: " ctrl+shift+a ".into(),
+            ..Config::default()
+        };
+        assert!(dup_secondary.validate(&installed).is_err());
+    }
+
+    #[test]
+    fn pill_duration_ms_validation_enforces_bounds() {
+        let installed = vec![default_language()];
+        for ok in [MIN_PILL_DURATION_MS, 1800, MAX_PILL_DURATION_MS] {
+            let cfg = Config {
+                pill_duration_ms: ok,
+                ..Config::default()
+            };
+            assert!(
+                cfg.validate(&installed).is_ok(),
+                "duration {ok} should pass"
+            );
+        }
+        for bad in [0, 499, 10_001, u32::MAX] {
+            let cfg = Config {
+                pill_duration_ms: bad,
+                ..Config::default()
+            };
+            assert!(
+                cfg.validate(&installed).is_err(),
+                "duration {bad} should fail"
+            );
+        }
+    }
+
+    #[test]
+    fn export_and_import_toml_roundtrip_and_enforce_safety() {
+        let installed = vec![default_language(), "fr-FR".to_owned()];
+        let original = Config {
+            code_mode: true,
+            smart_reflow: true,
+            table_mode: true,
+            append_mode: true,
+            auto_detect_language: false,
+            hotkey_alt_lines: "CmdOrCtrl+Shift+X".into(),
+            pill_duration_ms: 2500,
+            update_channel: crate::update::UpdateChannel::Beta,
+            onboarding_completed: true,
+            ..Config::default()
+        };
+        let exported = original.export_toml().unwrap();
+        let imported = Config::import_toml(&exported, &installed).unwrap();
+        assert_eq!(imported, original);
+
+        // Rejects oversized input.
+        let oversized = "#".repeat(MAX_CONFIG_BYTES + 1);
+        assert_eq!(
+            Config::import_toml(&oversized, &installed),
+            Err("Config is too large".into())
+        );
+        // Rejects unknown fields and remote engines.
+        assert!(Config::import_toml("provider = 'cloud'", &installed).is_err());
+        assert!(Config::import_toml("engine = 'cloud'", &installed).is_err());
+        // Rejects invalid bounds even on valid TOML.
+        assert!(Config::import_toml("pill_duration_ms = 100", &installed).is_err());
     }
 
     #[cfg(target_os = "windows")]
@@ -540,12 +777,12 @@ mod tests {
             ..Config::default()
         };
         assert!(invalid.validate(&installed).is_err());
-        let installed_lang = Config {
+        let bad_secondary = Config {
             language: "de-DE".into(),
             secondary_languages: vec!["xx-UNINSTALLED".into()],
             ..Config::default()
         };
-        assert!(installed_lang.validate(&installed).is_ok());
+        assert!(bad_secondary.validate(&installed).is_err());
     }
 
     #[cfg(target_os = "linux")]

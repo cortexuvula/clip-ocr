@@ -8,6 +8,18 @@ const listenEvent = (name, handler) => {
   return null;
 };
 
+function getCurrentTauriWindow() {
+  const tauriWin = window.__TAURI__ && window.__TAURI__.window;
+  if (tauriWin && typeof tauriWin.getCurrentWindow === 'function') {
+    try {
+      return tauriWin.getCurrentWindow();
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
 function extractErrorMessage(error) {
   const raw = typeof error === 'string'
     ? error
@@ -15,8 +27,9 @@ function extractErrorMessage(error) {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
-const section = location.hash.slice(1);
-const allowed = ['settings', 'progress', 'selftest'];
+const modeParam = new URLSearchParams(location.search).get('mode');
+const section = (modeParam || location.hash.slice(1) || '').trim();
+const allowed = ['settings', 'progress', 'review', 'selftest'];
 if (allowed.includes(section)) document.getElementById(section).hidden = false;
 
 function reportGlobalError(prefix, errorOrMsg) {
@@ -26,6 +39,12 @@ function reportGlobalError(prefix, errorOrMsg) {
     const s = document.getElementById('status');
     if (s) {
       s.className = 'err';
+      s.textContent = text;
+    }
+  } else if (section === 'review') {
+    const s = document.getElementById('review-status');
+    if (s) {
+      s.className = 'review-status err';
       s.textContent = text;
     }
   } else if (section === 'selftest') {
@@ -47,6 +66,29 @@ window.addEventListener('error', event => {
 window.addEventListener('unhandledrejection', event => {
   reportGlobalError('Unhandled error', event && event.reason);
 });
+
+async function copyPlainText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(area);
+    return Boolean(ok);
+  } catch (_) {
+    return false;
+  }
+}
 
 if (section === 'progress') {
   document.body.classList.add('pill');
@@ -101,44 +143,363 @@ if (section === 'progress') {
   window.addEventListener('pagehide', cleanupProgress);
 }
 
+if (section === 'review') {
+  const reviewHeading = document.getElementById('review-heading');
+  const reviewMeta = document.getElementById('review-meta');
+  const reviewText = document.getElementById('review-text');
+  const reviewStatus = document.getElementById('review-status');
+  const copyBtn = document.getElementById('review-copy');
+  const copyUnwrappedBtn = document.getElementById('review-copy-unwrapped');
+  const appendBtn = document.getElementById('review-append');
+  const cancelBtn = document.getElementById('review-cancel');
+
+  let disposed = false;
+  let submitting = false;
+  let finished = false;
+  let allowClose = false;
+  let unlistenReview = null;
+  let unlistenClose = null;
+
+  function setReviewButtonsDisabled(disabled) {
+    copyBtn.disabled = disabled;
+    copyUnwrappedBtn.disabled = disabled;
+    appendBtn.disabled = disabled;
+    cancelBtn.disabled = disabled;
+    reviewText.disabled = disabled;
+  }
+
+  function updateReviewMeta() {
+    const value = reviewText.value || '';
+    const chars = Array.from(value).length;
+    const lines = value.length === 0 ? 0 : value.split(/\r\n|\r|\n/).length;
+    reviewMeta.textContent = `${chars} ${chars === 1 ? 'char' : 'chars'} · ${lines} ${lines === 1 ? 'line' : 'lines'}`;
+  }
+
+  function applyReviewPayload(payload) {
+    if (payload == null) return;
+    const text = typeof payload === 'string'
+      ? payload
+      : (typeof payload.text === 'string' ? payload.text : '');
+    reviewText.value = text;
+    updateReviewMeta();
+    reviewStatus.className = 'review-status';
+    reviewStatus.textContent = '';
+    reviewText.focus();
+    reviewText.setSelectionRange(0, reviewText.value.length);
+  }
+
+  function closeReviewWindow() {
+    allowClose = true;
+    const current = getCurrentTauriWindow();
+    if (current) {
+      if (typeof current.destroy === 'function') {
+        current.destroy().catch(() => {
+          if (typeof current.close === 'function') {
+            current.close().catch(() => window.close());
+          } else {
+            window.close();
+          }
+        });
+        return;
+      }
+      if (typeof current.close === 'function') {
+        current.close().catch(() => window.close());
+        return;
+      }
+    }
+    window.close();
+  }
+
+  async function submitReview(action) {
+    if (submitting || finished) return;
+    submitting = true;
+    setReviewButtonsDisabled(true);
+    reviewStatus.className = 'review-status';
+    reviewStatus.textContent = action === 'cancel' ? 'Cancelling…' : 'Copying…';
+    try {
+      const out = await invoke('finish_review', {
+        action,
+        text: action === 'cancel' ? '' : reviewText.value,
+      });
+      if (action !== 'cancel' && out && out.status === 'failed') {
+        submitting = false;
+        if (!disposed) {
+          setReviewButtonsDisabled(false);
+          const reasonPart = out.reason ? ` (${out.reason})` : '';
+          reviewStatus.className = 'review-status err';
+          reviewStatus.textContent = `Could not write to clipboard${reasonPart}. Your text is preserved above.`;
+        }
+        return;
+      }
+      finished = true;
+      closeReviewWindow();
+    } catch (error) {
+      submitting = false;
+      if (!disposed) {
+        setReviewButtonsDisabled(false);
+        reviewStatus.className = 'review-status err';
+        reviewStatus.textContent = extractErrorMessage(error) || 'Could not complete review action.';
+      }
+    }
+  }
+
+  reviewText.addEventListener('input', updateReviewMeta);
+  copyBtn.addEventListener('click', () => submitReview('copy'));
+  copyUnwrappedBtn.addEventListener('click', () => submitReview('copy_unwrapped'));
+  appendBtn.addEventListener('click', () => submitReview('append'));
+  cancelBtn.addEventListener('click', () => submitReview('cancel'));
+
+  window.addEventListener('keydown', event => {
+    if (submitting || finished) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      submitReview('copy');
+      return;
+    }
+    if (
+      event.key === 'Escape' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      event.preventDefault();
+      submitReview('cancel');
+    }
+  });
+
+  async function initReview() {
+    updateReviewMeta();
+    const sub = listenEvent('review-text', event => {
+      if (disposed || !event) return;
+      applyReviewPayload(event.payload);
+    });
+    const current = getCurrentTauriWindow();
+    const closeSub =
+      current && typeof current.onCloseRequested === 'function'
+        ? current.onCloseRequested(async event => {
+            if (allowClose || finished) return;
+            event.preventDefault();
+            await submitReview('cancel');
+          })
+        : null;
+
+    await Promise.all([
+      sub
+        ? sub
+            .then(fn => {
+              if (disposed) {
+                if (typeof fn === 'function') fn();
+              } else {
+                unlistenReview = fn;
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+      closeSub
+        ? closeSub
+            .then(fn => {
+              if (disposed) {
+                if (typeof fn === 'function') fn();
+              } else {
+                unlistenClose = fn;
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+    ]);
+
+    if (disposed) return;
+    try {
+      const payload = await invoke('get_review_payload');
+      if (!disposed && payload != null) {
+        applyReviewPayload(payload);
+      } else if (!disposed && reviewHeading) {
+        reviewHeading.focus();
+      }
+    } catch (error) {
+      if (!disposed) {
+        reviewStatus.className = 'review-status err';
+        reviewStatus.textContent = extractErrorMessage(error) || 'Could not load captured text.';
+      }
+    }
+  }
+
+  initReview();
+
+  const cleanupReview = () => {
+    disposed = true;
+    if (typeof unlistenReview === 'function') {
+      unlistenReview();
+      unlistenReview = null;
+    }
+    if (typeof unlistenClose === 'function') {
+      unlistenClose();
+      unlistenClose = null;
+    }
+  };
+  window.addEventListener('beforeunload', cleanupReview);
+  window.addEventListener('pagehide', cleanupReview);
+}
+
 if (section === 'settings') {
   const DEFAULT_HOTKEY = 'CmdOrCtrl+Alt+X';
+  const DEFAULT_PILL_DURATION_MS = 1800;
+  const MIN_PILL_DURATION_MS = 500;
+  const MAX_PILL_DURATION_MS = 10000;
   const ENGINE_LABELS = {
     macVision: 'Apple Vision (on-device)',
     Tesseract: 'Tesseract (on-device)',
     WinRT: 'Windows OCR (on-device)',
   };
 
+  // Offline language display name helper with safe fallback to raw code.
+  let languageDisplayNames = null;
+  if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+    try {
+      languageDisplayNames = new Intl.DisplayNames(undefined, { type: 'language' });
+    } catch (_) {
+      try {
+        languageDisplayNames = new Intl.DisplayNames(['en'], { type: 'language' });
+      } catch (_) {
+        languageDisplayNames = null;
+      }
+    }
+  }
+
+  const TESSERACT_SPECIAL_TAGS = {
+    chi_sim: { tag: 'zh-Hans', suffix: '' },
+    chi_tra: { tag: 'zh-Hant', suffix: '' },
+    chi_sim_vert: { tag: 'zh-Hans', suffix: 'Vertical' },
+    chi_tra_vert: { tag: 'zh-Hant', suffix: 'Vertical' },
+    jpn_vert: { tag: 'ja', suffix: 'Vertical' },
+    kor_vert: { tag: 'ko', suffix: 'Vertical' },
+    srp_latn: { tag: 'sr-Latn', suffix: '' },
+    uzb_cyrl: { tag: 'uz-Cyrl', suffix: '' },
+    aze_cyrl: { tag: 'az-Cyrl', suffix: '' },
+    deu_frak: { tag: 'de', suffix: 'Fraktur' },
+    frk: { tag: 'de', suffix: 'Fraktur' },
+  };
+
+  function formatLanguageLabel(code) {
+    if (typeof code !== 'string') return '';
+    const trimmed = code.trim();
+    if (!trimmed) return '';
+    if (!languageDisplayNames) return trimmed;
+
+    const lower = trimmed.toLowerCase();
+    const special = Object.prototype.hasOwnProperty.call(TESSERACT_SPECIAL_TAGS, lower)
+      ? TESSERACT_SPECIAL_TAGS[lower]
+      : null;
+    const lookupTag = special ? special.tag : trimmed.replace(/_/g, '-');
+
+    try {
+      const resolved = languageDisplayNames.of(lookupTag);
+      if (
+        typeof resolved === 'string' &&
+        resolved.trim() &&
+        resolved.toLowerCase() !== lookupTag.toLowerCase() &&
+        resolved.toLowerCase() !== trimmed.toLowerCase()
+      ) {
+        const display = special && special.suffix
+          ? `${resolved} (${special.suffix})`
+          : resolved;
+        return `${display} — ${trimmed}`;
+      }
+    } catch (_) {}
+    return trimmed;
+  }
+
   const status = document.getElementById('status');
   const form = document.getElementById('form');
   const settingsHeading = document.getElementById('settings-heading');
   const fieldsEl = document.getElementById('settings-fields');
+
+  // Onboarding banner elements
+  const onboardingBanner = document.getElementById('onboarding-banner');
+  const onboardingTitle = document.getElementById('onboarding-title');
+  const onboardingSummary = document.getElementById('onboarding-summary');
+  const onboardingHotkeyNote = document.getElementById('onboarding-hotkey-note');
+  const onboardingWaylandWrap = document.getElementById('onboarding-wayland-wrap');
+  const onboardingWaylandCmd = document.getElementById('onboarding-wayland-cmd');
+  const onboardingWaylandCopy = document.getElementById('onboarding-wayland-copy');
+  const onboardingPrereqs = document.getElementById('onboarding-prereqs');
+  const onboardingScreenRecordingBtn = document.getElementById('onboarding-screen-recording');
+  const onboardingWinLangBtn = document.getElementById('onboarding-win-lang');
+  const onboardingDismissBtn = document.getElementById('onboarding-dismiss');
+
+  // Shortcut elements
   const hotkeyInput = document.getElementById('hotkey');
   const hotkeyPreview = document.getElementById('hotkey-preview');
   const recordButton = document.getElementById('hotkey-record');
+  const waylandHotkeyGuide = document.getElementById('wayland-hotkey-guide');
+  const waylandBindCmd = document.getElementById('wayland-bind-cmd');
+  const waylandCopyCmdBtn = document.getElementById('wayland-copy-cmd');
+  const waylandCopyStatus = document.getElementById('wayland-copy-status');
+
+  const hotkeyAltLinesInput = document.getElementById('hotkey-alt-lines');
+  const hotkeyAltLinesRecord = document.getElementById('hotkey-alt-lines-record');
+  const hotkeyAltLinesClear = document.getElementById('hotkey-alt-lines-clear');
+  const hotkeyAltLinesPreview = document.getElementById('hotkey-alt-lines-preview');
+
+  const hotkeyAppendInput = document.getElementById('hotkey-append');
+  const hotkeyAppendRecord = document.getElementById('hotkey-append-record');
+  const hotkeyAppendClear = document.getElementById('hotkey-append-clear');
+  const hotkeyAppendPreview = document.getElementById('hotkey-append-preview');
+
+  const hotkeyClipImageInput = document.getElementById('hotkey-clipboard-image');
+  const hotkeyClipImageRecord = document.getElementById('hotkey-clipboard-image-record');
+  const hotkeyClipImageClear = document.getElementById('hotkey-clipboard-image-clear');
+  const hotkeyClipImagePreview = document.getElementById('hotkey-clipboard-image-preview');
+
+  const hotkeyRepeatRegionRow = document.getElementById('hotkey-repeat-region-row');
+  const hotkeyRepeatRegionInput = document.getElementById('hotkey-repeat-region');
+  const hotkeyRepeatRegionRecord = document.getElementById('hotkey-repeat-region-record');
+  const hotkeyRepeatRegionClear = document.getElementById('hotkey-repeat-region-clear');
+  const hotkeyRepeatRegionPreview = document.getElementById('hotkey-repeat-region-preview');
+  const repeatRegionUnsupportedNote = document.getElementById('repeat-region-unsupported-note');
+
+  // Engine / language elements
   const engineLabel = document.getElementById('engine-label');
   const engineSelect = document.getElementById('engine');
   const engineReadonly = document.getElementById('engine-readonly');
   const languageSelect = document.getElementById('language');
+  const refreshLanguagesBtn = document.getElementById('refresh-languages');
   const secondaryRow = document.getElementById('secondary-languages-row');
   const secondaryList = document.getElementById('secondary-languages');
   const secondaryChips = document.getElementById('secondary-languages-chips');
   const secondarySummary = document.getElementById('secondary-languages-summary');
+  const secondaryFilterInput = document.getElementById('secondary-languages-filter');
   const secondaryHint = document.getElementById('secondary-languages-hint');
+  const autoDetectRow = document.getElementById('auto-detect-language-row');
+  const autoDetectCheckbox = document.getElementById('auto-detect-language');
   const minConfidenceRow = document.getElementById('min-confidence-row');
   const minConfidenceInput = document.getElementById('min-confidence');
   const minConfidenceOutput = document.getElementById('min-confidence-value');
+
+  // Modes & behavior elements
   const collapseCheckbox = document.getElementById('collapse');
+  const smartReflowCheckbox = document.getElementById('smart-reflow');
+  const codeModeCheckbox = document.getElementById('code-mode');
+  const tableModeCheckbox = document.getElementById('table-mode');
+  const appendModeCheckbox = document.getElementById('append-mode');
   const loginCheckbox = document.getElementById('login');
+
+  // Feedback, privacy & tray elements
+  const reviewBeforeCopyCheckbox = document.getElementById('review-before-copy');
+  const pillPreviewCheckbox = document.getElementById('pill-preview');
+  const sessionHistoryCheckbox = document.getElementById('session-history');
+  const soundFeedbackCheckbox = document.getElementById('sound-feedback');
+  const pillEnabledCheckbox = document.getElementById('pill-enabled');
+  const pillDurationRow = document.getElementById('pill-duration-row');
+  const pillDurationInput = document.getElementById('pill-duration');
+  const pillDurationOutput = document.getElementById('pill-duration-value');
+  const monochromeTrayCheckbox = document.getElementById('monochrome-tray-icon');
+
+  // Updates elements
   const updatesAutoCheckbox = document.getElementById('updates-auto');
+  const updateChannelSelect = document.getElementById('update-channel');
   const updatesDisclosure = document.getElementById('updates-disclosure');
-  const saveButton = document.getElementById('save-button');
-  const dirtyIndicator = document.getElementById('dirty-indicator');
-  const unsavedConfirmEl = document.getElementById('unsaved-confirm');
-  const unsavedConfirmText = document.getElementById('unsaved-confirm-text');
-  const unsavedConfirmSaveBtn = document.getElementById('unsaved-confirm-save');
-  const unsavedConfirmDiscardBtn = document.getElementById('unsaved-confirm-discard');
-  const unsavedConfirmCancelBtn = document.getElementById('unsaved-confirm-cancel');
   const updateBanner = document.getElementById('update-banner');
   const updateBannerTitle = document.getElementById('update-banner-title');
   const updateBannerDate = document.getElementById('update-banner-date');
@@ -146,6 +507,7 @@ if (section === 'settings') {
   const updateBannerFallback = document.getElementById('update-banner-fallback');
   const updateBannerDismiss = document.getElementById('update-banner-dismiss');
   const updateBannerInstallBtn = document.getElementById('update-banner-install');
+  const updateBannerSkipBtn = document.getElementById('update-banner-skip');
   const updateBannerReviewBtn = document.getElementById('update-banner-review');
   const updateLiveEl = document.getElementById('update-live');
   const updateStatusLine = document.getElementById('update-status');
@@ -159,9 +521,40 @@ if (section === 'settings') {
   const updateCheckBtn = document.getElementById('update-check');
   const updateInstallBtn = document.getElementById('update-install');
   const updateCancelBtn = document.getElementById('update-cancel');
+  const updateSkipBtn = document.getElementById('update-skip');
+  const updateClearSkipBtn = document.getElementById('update-clear-skip');
   const updateReviewBtn = document.getElementById('update-review');
+
+  // Diagnostics & tools elements
   const diagPermissionAction = document.getElementById('diag-permission-action');
   const openScreenRecordingBtn = document.getElementById('open-screen-recording');
+  const diagWinLangAction = document.getElementById('diag-win-lang-action');
+  const openWinLangBtn = document.getElementById('open-windows-language-settings');
+  const diagShortcutsPausedLabel = document.getElementById('diag-shortcuts-paused-label');
+  const diagShortcutsPausedValue = document.getElementById('diag-shortcuts-paused');
+  const diagLinuxBackendLabel = document.getElementById('diag-linux-backend-label');
+  const diagLinuxBackendValue = document.getElementById('diag-linux-backend');
+  const diagTessdataLabel = document.getElementById('diag-tessdata-label');
+  const diagTessdataValue = document.getElementById('diag-tessdata');
+  const testCaptureBtn = document.getElementById('test-capture-btn');
+  const copyDiagnosticsBtn = document.getElementById('copy-diagnostics-btn');
+  const revealConfigDirBtn = document.getElementById('reveal-config-dir-btn');
+  const exportConfigBtn = document.getElementById('export-config-btn');
+  const importConfigBtn = document.getElementById('import-config-btn');
+  const resetSettingsBtn = document.getElementById('reset-settings-btn');
+  const resetConfirmEl = document.getElementById('reset-confirm');
+  const resetConfirmApplyBtn = document.getElementById('reset-confirm-apply');
+  const resetConfirmCancelBtn = document.getElementById('reset-confirm-cancel');
+  const toolsStatus = document.getElementById('tools-status');
+
+  // Save bar elements
+  const saveButton = document.getElementById('save-button');
+  const dirtyIndicator = document.getElementById('dirty-indicator');
+  const unsavedConfirmEl = document.getElementById('unsaved-confirm');
+  const unsavedConfirmText = document.getElementById('unsaved-confirm-text');
+  const unsavedConfirmSaveBtn = document.getElementById('unsaved-confirm-save');
+  const unsavedConfirmDiscardBtn = document.getElementById('unsaved-confirm-discard');
+  const unsavedConfirmCancelBtn = document.getElementById('unsaved-confirm-cancel');
 
   const SELF_UPDATE_DISCLOSURE =
     'When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. ' +
@@ -182,11 +575,19 @@ if (section === 'settings') {
 
   let currentVersion = '';
   let shippedEngine = '';
+  let platformOs = '';
+  let isWaylandSession = false;
+  let supportsRepeatRegion = true;
+  let linuxCaptureDiag = null;
+  let tessdataDirs = [];
+  let lastDiagnostics = null;
+  let onboardingCompleted = false;
   let installedLanguages = [];
   let selectedSecondary = new Set();
   let formLoaded = false;
   let saveInFlight = false;
   let savedSnapshot = null;
+  let allowProgrammaticClose = false;
 
   let disposed = false;
   let loadRequestId = 0;
@@ -201,31 +602,38 @@ if (section === 'settings') {
   let manualCheckInFlight = false;
   let installPending = false;
   let cancelInFlight = false;
+  let skipInFlight = false;
   let pendingUnsavedAction = null;
   let unlistenUpdate = null;
   let unlistenDiagnostics = null;
+  let unlistenCloseRequested = null;
   let fallbackTimer = null;
   let fallbackPollCount = 0;
 
   function isMacPlatform() {
-    return shippedEngine === 'macVision';
+    return platformOs === 'macos' || shippedEngine === 'macVision';
   }
 
   function isWindowsPlatform() {
-    return shippedEngine === 'WinRT';
+    return platformOs === 'windows' || shippedEngine === 'WinRT';
+  }
+
+  function isLinuxPlatform() {
+    return platformOs === 'linux' || shippedEngine === 'Tesseract';
   }
 
   function getActiveEngine() {
     return engineSelect.value || shippedEngine || '';
   }
 
-  function isWinRtEngine() {
-    return getActiveEngine().toLowerCase() === 'winrt';
-  }
-
   function setFormInteractive(enabled) {
     fieldsEl.disabled = !enabled;
     saveButton.disabled = !enabled || saveInFlight;
+  }
+
+  function setToolsStatus(text, tone) {
+    toolsStatus.className = tone ? `tools-status ${tone}` : 'tools-status';
+    toolsStatus.textContent = text || '';
   }
 
   function formatConfidenceNumber(value) {
@@ -237,6 +645,23 @@ if (section === 'settings') {
   function formatConfidenceDisplay(value) {
     const fixed = formatConfidenceNumber(value);
     return fixed === '0.00' ? '0.00 (off)' : fixed;
+  }
+
+  function clampPillDuration(value) {
+    const n = Math.round(Number(value));
+    if (!Number.isFinite(n)) return DEFAULT_PILL_DURATION_MS;
+    return Math.min(MAX_PILL_DURATION_MS, Math.max(MIN_PILL_DURATION_MS, n));
+  }
+
+  function formatPillDurationDisplay(ms) {
+    return `${(clampPillDuration(ms) / 1000).toFixed(1)} s`;
+  }
+
+  function syncPillDurationRow() {
+    const enabled = Boolean(pillEnabledCheckbox.checked);
+    pillDurationInput.disabled = !enabled;
+    pillDurationRow.classList.toggle('is-dimmed', !enabled);
+    pillDurationOutput.textContent = formatPillDurationDisplay(pillDurationInput.value);
   }
 
   function formatHotkeyForPlatform(raw) {
@@ -273,17 +698,74 @@ if (section === 'settings') {
       .join('+');
   }
 
-  function updateHotkeyPreview() {
-    const raw = hotkeyInput.value.trim();
-    if (!raw) {
-      hotkeyPreview.textContent = `Default on this device: ${formatHotkeyForPlatform(DEFAULT_HOTKEY)}`;
+  const HOTKEY_FIELDS = [
+    {
+      input: hotkeyInput,
+      recordBtn: recordButton,
+      clearBtn: null,
+      previewEl: hotkeyPreview,
+      isPrimary: true,
+      idleLabel: 'Record shortcut',
+    },
+    {
+      input: hotkeyAltLinesInput,
+      recordBtn: hotkeyAltLinesRecord,
+      clearBtn: hotkeyAltLinesClear,
+      previewEl: hotkeyAltLinesPreview,
+      isPrimary: false,
+      idleLabel: 'Record',
+    },
+    {
+      input: hotkeyAppendInput,
+      recordBtn: hotkeyAppendRecord,
+      clearBtn: hotkeyAppendClear,
+      previewEl: hotkeyAppendPreview,
+      isPrimary: false,
+      idleLabel: 'Record',
+    },
+    {
+      input: hotkeyClipImageInput,
+      recordBtn: hotkeyClipImageRecord,
+      clearBtn: hotkeyClipImageClear,
+      previewEl: hotkeyClipImagePreview,
+      isPrimary: false,
+      idleLabel: 'Record',
+    },
+    {
+      input: hotkeyRepeatRegionInput,
+      recordBtn: hotkeyRepeatRegionRecord,
+      clearBtn: hotkeyRepeatRegionClear,
+      previewEl: hotkeyRepeatRegionPreview,
+      isPrimary: false,
+      idleLabel: 'Record',
+    },
+  ];
+
+  function updateSingleHotkeyPreview(field) {
+    const raw = field.input.value.trim();
+    if (field.isPrimary) {
+      if (!raw) {
+        field.previewEl.textContent = `Default on this device: ${formatHotkeyForPlatform(DEFAULT_HOTKEY)}`;
+      } else {
+        field.previewEl.textContent = `On this device: ${formatHotkeyForPlatform(raw)}`;
+      }
     } else {
-      hotkeyPreview.textContent = `On this device: ${formatHotkeyForPlatform(raw)}`;
+      field.previewEl.textContent = raw
+        ? `On this device: ${formatHotkeyForPlatform(raw)}`
+        : 'Not set';
+      if (field.clearBtn) {
+        field.clearBtn.disabled = !raw;
+      }
+    }
+  }
+
+  function updateAllHotkeyPreviews() {
+    for (const field of HOTKEY_FIELDS) {
+      updateSingleHotkeyPreview(field);
     }
   }
 
   function getSelectedSecondaryList() {
-    if (isWinRtEngine()) return [];
     const primary = languageSelect.value;
     const ordered = [];
     for (const lang of installedLanguages) {
@@ -299,17 +781,42 @@ if (section === 'settings') {
     return ordered;
   }
 
-  function captureFormSnapshot() {
-    return JSON.stringify({
+  function buildConfigPayload() {
+    return {
       hotkey: hotkeyInput.value.trim(),
       engine: getActiveEngine(),
       language: languageSelect.value,
       secondary_languages: getSelectedSecondaryList(),
-      min_confidence: formatConfidenceNumber(minConfidenceInput.value),
-      collapse_line_breaks: collapseCheckbox.checked,
-      launch_at_login: loginCheckbox.checked,
-      update_checks: updatesAutoCheckbox.checked,
-    });
+      min_confidence: Number(formatConfidenceNumber(minConfidenceInput.value)),
+      collapse_line_breaks: Boolean(collapseCheckbox.checked),
+      code_mode: Boolean(codeModeCheckbox.checked),
+      smart_reflow: Boolean(smartReflowCheckbox.checked),
+      table_mode: Boolean(tableModeCheckbox.checked),
+      append_mode: Boolean(appendModeCheckbox.checked),
+      auto_detect_language: Boolean(autoDetectCheckbox.checked),
+      hotkey_alt_lines: hotkeyAltLinesInput.value.trim(),
+      hotkey_append: hotkeyAppendInput.value.trim(),
+      hotkey_clipboard_image: hotkeyClipImageInput.value.trim(),
+      hotkey_repeat_region: hotkeyRepeatRegionInput.value.trim(),
+      review_before_copy: Boolean(reviewBeforeCopyCheckbox.checked),
+      pill_preview: Boolean(pillPreviewCheckbox.checked),
+      session_history: Boolean(sessionHistoryCheckbox.checked),
+      sound_feedback: Boolean(soundFeedbackCheckbox.checked),
+      pill_enabled: Boolean(pillEnabledCheckbox.checked),
+      pill_duration_ms: clampPillDuration(pillDurationInput.value),
+      monochrome_tray_icon: Boolean(monochromeTrayCheckbox.checked),
+      launch_at_login: Boolean(loginCheckbox.checked),
+      update_checks: Boolean(updatesAutoCheckbox.checked),
+      update_channel: updateChannelSelect.value === 'beta' ? 'beta' : 'stable',
+      onboarding_completed: Boolean(onboardingCompleted),
+    };
+  }
+
+  function captureFormSnapshot() {
+    const payload = buildConfigPayload();
+    // onboarding_completed is mutated directly by "Got it" without marking form dirty.
+    delete payload.onboarding_completed;
+    return JSON.stringify(payload);
   }
 
   function isFormDirty() {
@@ -376,7 +883,10 @@ if (section === 'settings') {
     if (active.length === 0) {
       secondaryChips.hidden = true;
       secondaryChips.replaceChildren();
-      secondarySummary.textContent = getActiveEngine() === 'macVision' ? 'Automatic' : 'None';
+      secondarySummary.textContent =
+        getActiveEngine() === 'macVision' && autoDetectCheckbox.checked
+          ? 'Automatic'
+          : 'None';
       return;
     }
 
@@ -387,7 +897,8 @@ if (section === 'settings') {
       chip.className = 'chip';
 
       const text = document.createElement('span');
-      text.textContent = installedLanguages.includes(lang) ? lang : `${lang} (not installed)`;
+      const label = formatLanguageLabel(lang);
+      text.textContent = installedLanguages.includes(lang) ? label : `${label} (not installed)`;
       chip.appendChild(text);
 
       const removeBtn = document.createElement('button');
@@ -428,7 +939,24 @@ if (section === 'settings') {
       return;
     }
 
-    const items = allOptions.map(lang => {
+    const query = (secondaryFilterInput.value || '').trim().toLowerCase();
+    const filtered = query
+      ? allOptions.filter(lang => {
+          const label = formatLanguageLabel(lang).toLowerCase();
+          return lang.toLowerCase().includes(query) || label.includes(query);
+        })
+      : allOptions;
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'checkbox-empty';
+      empty.textContent = 'No matching languages.';
+      secondaryList.replaceChildren(empty);
+      renderSecondaryChipsAndSummary();
+      return;
+    }
+
+    const items = filtered.map(lang => {
       const isPrimary = lang === primary;
       const isInstalled = installedLanguages.includes(lang);
 
@@ -451,7 +979,8 @@ if (section === 'settings') {
       });
 
       const text = document.createElement('span');
-      text.textContent = isInstalled ? lang : `${lang} (not installed)`;
+      const label = formatLanguageLabel(lang);
+      text.textContent = isInstalled ? label : `${label} (not installed)`;
 
       row.appendChild(cb);
       row.appendChild(text);
@@ -472,18 +1001,119 @@ if (section === 'settings') {
 
   function syncEngineDependentRows() {
     const activeEngine = getActiveEngine();
-    minConfidenceRow.hidden = activeEngine !== 'macVision';
-    secondaryRow.hidden = isWinRtEngine();
-    if (activeEngine === 'macVision') {
-      secondaryHint.textContent = 'Optional fallback languages. Leave empty to let Apple Vision automatically detect languages on macOS 13+.';
-    } else {
+    const isVision = activeEngine === 'macVision';
+    const isWinRt = activeEngine.toLowerCase() === 'winrt';
+    minConfidenceRow.hidden = !isVision;
+    autoDetectRow.hidden = !isVision;
+    secondaryRow.hidden = false;
+
+    if (isVision) {
       secondaryHint.textContent = 'Optional fallback languages tried alongside the primary language.';
+    } else if (isWinRt) {
+      secondaryHint.textContent = 'Optional fallback languages tried sequentially if the primary Windows OCR language finds no text.';
+    } else {
+      secondaryHint.textContent = 'Optional fallback languages combined with the primary Tesseract language.';
     }
+
+    const showRepeatRow = supportsRepeatRegion || Boolean(hotkeyRepeatRegionInput.value.trim());
+    hotkeyRepeatRegionRow.hidden = !showRepeatRow;
+    repeatRegionUnsupportedNote.hidden = supportsRepeatRegion;
+
+    diagWinLangAction.hidden = !isWindowsPlatform();
     renderSecondaryChipsAndSummary();
+  }
+
+  function renderOnboardingBanner() {
+    const prereqs = [];
+    const permissionMissing =
+      isMacPlatform() &&
+      lastDiagnostics &&
+      (typeof lastDiagnostics.permission_granted === 'boolean'
+        ? !lastDiagnostics.permission_granted
+        : lastDiagnostics.last_status === 'permission_denied');
+
+    if (permissionMissing) {
+      prereqs.push('Screen Recording permission is required on macOS before captures can read on-screen text.');
+    }
+    if (isLinuxPlatform() && linuxCaptureDiag && linuxCaptureDiag.missing_hint) {
+      prereqs.push(linuxCaptureDiag.missing_hint);
+    }
+    if (installedLanguages.length === 0) {
+      if (isLinuxPlatform()) {
+        const dirsNote = tessdataDirs.length > 0
+          ? ` Searched: ${tessdataDirs.join(', ')}.`
+          : '';
+        prereqs.push(
+          `No Tesseract language packs found. Install e.g. tesseract-ocr-eng (Debian/Ubuntu), tesseract-data-eng (Arch), or tesseract-langpack-eng (Fedora), then click Refresh languages.${dirsNote}`
+        );
+      } else if (isWindowsPlatform()) {
+        prereqs.push('No Windows OCR language packs detected. Open Windows Language Settings to install one, then click Refresh languages.');
+      } else {
+        prereqs.push('No OCR languages detected on this system.');
+      }
+    }
+
+    const needsWelcome = !onboardingCompleted;
+    const show = needsWelcome || prereqs.length > 0;
+    if (!show) {
+      onboardingBanner.hidden = true;
+      return;
+    }
+
+    onboardingBanner.classList.toggle('is-warn', prereqs.length > 0);
+    onboardingTitle.textContent = needsWelcome ? 'Welcome to ClipOCR' : 'Setup needed';
+
+    if (isWaylandSession) {
+      onboardingSummary.textContent =
+        'ClipOCR runs silently in your tray. On Wayland, bind the capture command in your compositor or trigger Capture from the tray menu.';
+      onboardingHotkeyNote.hidden = true;
+      onboardingWaylandCmd.textContent = 'clipocr --capture-ocr';
+      onboardingWaylandWrap.hidden = false;
+    } else {
+      const displayKey = formatHotkeyForPlatform(hotkeyInput.value.trim() || DEFAULT_HOTKEY);
+      onboardingSummary.textContent =
+        'ClipOCR runs silently in your menu bar or system tray — press your shortcut, drag over text, and paste anywhere.';
+      onboardingHotkeyNote.textContent = `Active shortcut: ${displayKey}`;
+      onboardingHotkeyNote.hidden = false;
+      onboardingWaylandWrap.hidden = true;
+    }
+
+    if (prereqs.length > 0) {
+      const nodes = prereqs.map(msg => {
+        const li = document.createElement('li');
+        li.textContent = msg;
+        return li;
+      });
+      onboardingPrereqs.replaceChildren(...nodes);
+      onboardingPrereqs.hidden = false;
+    } else {
+      onboardingPrereqs.replaceChildren();
+      onboardingPrereqs.hidden = true;
+    }
+
+    onboardingScreenRecordingBtn.hidden = !permissionMissing;
+    onboardingWinLangBtn.hidden = !(isWindowsPlatform() && installedLanguages.length === 0);
+    onboardingDismissBtn.hidden = !needsWelcome;
+    onboardingBanner.hidden = false;
   }
 
   minConfidenceInput.addEventListener('input', () => {
     minConfidenceOutput.textContent = formatConfidenceDisplay(minConfidenceInput.value);
+    updateDirtyState();
+  });
+
+  pillDurationInput.addEventListener('input', () => {
+    pillDurationOutput.textContent = formatPillDurationDisplay(pillDurationInput.value);
+    updateDirtyState();
+  });
+
+  pillEnabledCheckbox.addEventListener('change', () => {
+    syncPillDurationRow();
+    updateDirtyState();
+  });
+
+  autoDetectCheckbox.addEventListener('change', () => {
+    renderSecondaryChipsAndSummary();
     updateDirtyState();
   });
 
@@ -497,24 +1127,27 @@ if (section === 'settings') {
     updateDirtyState();
   });
 
-  hotkeyInput.addEventListener('input', () => {
-    updateHotkeyPreview();
-    updateDirtyState();
-  });
+  secondaryFilterInput.addEventListener('input', renderSecondaryLanguageList);
 
   collapseCheckbox.addEventListener('change', updateDirtyState);
+  smartReflowCheckbox.addEventListener('change', updateDirtyState);
+  codeModeCheckbox.addEventListener('change', updateDirtyState);
+  tableModeCheckbox.addEventListener('change', updateDirtyState);
+  appendModeCheckbox.addEventListener('change', updateDirtyState);
   loginCheckbox.addEventListener('change', updateDirtyState);
+  reviewBeforeCopyCheckbox.addEventListener('change', updateDirtyState);
+  pillPreviewCheckbox.addEventListener('change', updateDirtyState);
+  sessionHistoryCheckbox.addEventListener('change', updateDirtyState);
+  soundFeedbackCheckbox.addEventListener('change', updateDirtyState);
+  monochromeTrayCheckbox.addEventListener('change', updateDirtyState);
   updatesAutoCheckbox.addEventListener('change', updateDirtyState);
+  updateChannelSelect.addEventListener('change', updateDirtyState);
 
-  // Interactive shortcut recorder: keeps `#hotkey` directly editable while
-  // letting users press a key combination to populate Tauri's accelerator form.
-  let recordingShortcut = false;
+  // Interactive shortcut recorder shared by primary + secondary shortcuts.
+  let activeRecorder = null;
   let shortcutBeforeRecord = '';
   let suppressBlurCancel = false;
 
-  // Keys supported by global-hotkey 0.8 `parse_key`, mapped strictly from
-  // physical `event.code` so numpad and non-US keyboard layouts never emit
-  // unparseable tokens.
   const RECORDED_CODE_MAP = {
     NumpadAdd: 'NumpadAdd',
     NumpadSubtract: 'NumpadSubtract',
@@ -574,63 +1207,83 @@ if (section === 'settings') {
   }
 
   function stopRecording(restorePrevious) {
-    if (!recordingShortcut) return;
-    recordingShortcut = false;
-    recordButton.setAttribute('aria-pressed', 'false');
-    recordButton.textContent = 'Record shortcut';
+    if (!activeRecorder) return;
+    const field = activeRecorder;
+    activeRecorder = null;
+    field.recordBtn.setAttribute('aria-pressed', 'false');
+    field.recordBtn.textContent = field.idleLabel;
     if (restorePrevious) {
-      hotkeyInput.value = shortcutBeforeRecord;
-      updateHotkeyPreview();
+      field.input.value = shortcutBeforeRecord;
+      updateSingleHotkeyPreview(field);
       updateDirtyState();
     }
   }
 
-  recordButton.addEventListener('pointerdown', () => {
-    if (recordingShortcut) {
-      suppressBlurCancel = true;
-    }
-  });
+  for (const field of HOTKEY_FIELDS) {
+    field.input.addEventListener('input', () => {
+      updateSingleHotkeyPreview(field);
+      updateDirtyState();
+    });
 
-  recordButton.addEventListener('click', () => {
-    suppressBlurCancel = false;
-    if (recordingShortcut) {
-      stopRecording(true);
-      status.className = '';
-      status.textContent = 'Shortcut recording cancelled.';
-      return;
-    }
-    shortcutBeforeRecord = hotkeyInput.value;
-    recordingShortcut = true;
-    recordButton.setAttribute('aria-pressed', 'true');
-    recordButton.textContent = 'Press keys… (Esc)';
-    status.className = '';
-    status.textContent = 'Press keys… (Esc to cancel, Backspace to reset to default)';
-    hotkeyInput.focus();
-  });
+    field.recordBtn.addEventListener('pointerdown', () => {
+      if (activeRecorder === field) {
+        suppressBlurCancel = true;
+      }
+    });
 
-  hotkeyInput.addEventListener('blur', event => {
-    if (!recordingShortcut) return;
-    if (suppressBlurCancel || event.relatedTarget === recordButton) {
+    field.recordBtn.addEventListener('click', () => {
       suppressBlurCancel = false;
-      return;
+      if (activeRecorder === field) {
+        stopRecording(true);
+        status.className = '';
+        status.textContent = 'Shortcut recording cancelled.';
+        return;
+      }
+      if (activeRecorder) {
+        stopRecording(true);
+      }
+      shortcutBeforeRecord = field.input.value;
+      activeRecorder = field;
+      field.recordBtn.setAttribute('aria-pressed', 'true');
+      field.recordBtn.textContent = 'Press keys… (Esc)';
+      status.className = '';
+      status.textContent = field.isPrimary
+        ? 'Press keys… (Esc to cancel, Backspace to reset to default)'
+        : 'Press keys… (Esc to cancel, Backspace to clear)';
+      field.input.focus();
+    });
+
+    field.input.addEventListener('blur', event => {
+      if (activeRecorder !== field) return;
+      if (suppressBlurCancel || event.relatedTarget === field.recordBtn) {
+        suppressBlurCancel = false;
+        return;
+      }
+      stopRecording(true);
+    });
+
+    if (field.clearBtn) {
+      field.clearBtn.addEventListener('click', () => {
+        if (activeRecorder === field) {
+          stopRecording(false);
+        }
+        field.input.value = '';
+        updateSingleHotkeyPreview(field);
+        updateDirtyState();
+      });
     }
-    stopRecording(true);
-  });
+  }
 
   document.addEventListener('pointerdown', event => {
-    if (!recordingShortcut) return;
+    if (!activeRecorder) return;
     const target = event.target;
-    if (recordButton.contains(target)) return;
-    // Clicking anywhere outside the record button (including other controls or
-    // clicking `#hotkey` to type manually) cleanly exits recording mode.
+    if (activeRecorder.recordBtn.contains(target)) return;
     stopRecording(true);
   }, true);
 
   window.addEventListener('keydown', event => {
-    if (!recordingShortcut) return;
+    if (!activeRecorder) return;
 
-    // Never trap keyboard navigation: Tab and Shift+Tab cancel recording and
-    // let focus move normally.
     if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
       stopRecording(true);
       return;
@@ -642,6 +1295,7 @@ if (section === 'settings') {
     const isModifierOnly = ['Control', 'Shift', 'Alt', 'Meta', 'OS'].includes(event.key);
     if (isModifierOnly) return;
 
+    const field = activeRecorder;
     const hasMod = event.metaKey || event.ctrlKey || event.altKey || event.shiftKey;
     if (!hasMod && event.key === 'Escape') {
       stopRecording(true);
@@ -650,12 +1304,14 @@ if (section === 'settings') {
       return;
     }
     if (!hasMod && (event.key === 'Backspace' || event.key === 'Delete')) {
-      hotkeyInput.value = DEFAULT_HOTKEY;
+      field.input.value = field.isPrimary ? DEFAULT_HOTKEY : '';
       stopRecording(false);
-      updateHotkeyPreview();
+      updateSingleHotkeyPreview(field);
       updateDirtyState();
       status.className = '';
-      status.textContent = 'Shortcut reset to default — click Save settings to apply.';
+      status.textContent = field.isPrimary
+        ? 'Shortcut reset to default — click Save settings to apply.'
+        : 'Shortcut cleared — click Save settings to apply.';
       return;
     }
     if (!hasMod) {
@@ -678,9 +1334,9 @@ if (section === 'settings') {
     if (event.shiftKey) parts.push('Shift');
     parts.push(keyToken);
 
-    hotkeyInput.value = parts.join('+');
+    field.input.value = parts.join('+');
     stopRecording(false);
-    updateHotkeyPreview();
+    updateSingleHotkeyPreview(field);
     updateDirtyState();
     status.className = '';
     status.textContent = 'Shortcut captured — click Save settings to apply.';
@@ -689,15 +1345,23 @@ if (section === 'settings') {
   window.addEventListener('blur', () => stopRecording(true));
 
   function closeSettingsWindow() {
-    const tauriWin = window.__TAURI__ && window.__TAURI__.window;
-    if (tauriWin && typeof tauriWin.getCurrentWindow === 'function') {
-      try {
-        const current = tauriWin.getCurrentWindow();
-        if (current && typeof current.close === 'function') {
-          current.close().catch(() => window.close());
-          return;
-        }
-      } catch (_) {}
+    allowProgrammaticClose = true;
+    const current = getCurrentTauriWindow();
+    if (current) {
+      if (typeof current.destroy === 'function') {
+        current.destroy().catch(() => {
+          if (typeof current.close === 'function') {
+            current.close().catch(() => window.close());
+          } else {
+            window.close();
+          }
+        });
+        return;
+      }
+      if (typeof current.close === 'function') {
+        current.close().catch(() => window.close());
+        return;
+      }
     }
     window.close();
   }
@@ -705,7 +1369,7 @@ if (section === 'settings') {
   // Global keyboard shortcuts when not recording a shortcut:
   // Cmd/Ctrl+S to save; Esc to close window.
   window.addEventListener('keydown', event => {
-    if (recordingShortcut || event.defaultPrevented) return;
+    if (activeRecorder || event.defaultPrevented) return;
     if (
       (event.metaKey || event.ctrlKey) &&
       !event.altKey &&
@@ -732,7 +1396,10 @@ if (section === 'settings') {
     ) {
       event.preventDefault();
       if (saveInFlight) return;
-      if (pendingUnsavedAction) {
+      if (!resetConfirmEl.hidden) {
+        resetConfirmEl.hidden = true;
+        resetSettingsBtn.focus();
+      } else if (pendingUnsavedAction) {
         hideUnsavedConfirm(true);
       } else if (isFormDirty()) {
         showUnsavedConfirm('close', document.activeElement);
@@ -851,10 +1518,13 @@ if (section === 'settings') {
   }
 
   function syncUpdateButtons() {
-    const busy = isUpdateBusy(lastUpdateState) || manualCheckInFlight || installPending || cancelInFlight;
+    const busy = isUpdateBusy(lastUpdateState) || manualCheckInFlight || installPending || cancelInFlight || skipInFlight;
     updateCheckBtn.disabled = !formLoaded || busy;
     updateInstallBtn.disabled = !formLoaded || busy;
     updateBannerInstallBtn.disabled = !formLoaded || busy;
+    updateSkipBtn.disabled = !formLoaded || busy;
+    updateBannerSkipBtn.disabled = !formLoaded || busy;
+    updateClearSkipBtn.disabled = !formLoaded || busy;
     const canCancelNow = Boolean(
       lastUpdateState &&
       lastUpdateState.state === 'downloading' &&
@@ -882,6 +1552,8 @@ if (section === 'settings') {
     const v = version || currentVersion;
     const canInstall = Boolean(u.can_install);
     const isAvailable = u.state === 'available';
+    const isSkipped = Boolean(u.is_skipped);
+    const skippedVersion = typeof u.skipped_version === 'string' ? u.skipped_version.trim() : '';
     const isInstallFailure =
       u.state === 'failed' &&
       (u.phase === 'install' ||
@@ -926,7 +1598,17 @@ if (section === 'settings') {
       setUpdateStatusText(`ClipOCR v${v} is up to date.${checkedPart}${queuedPart}`, 'ok');
     } else if (u.state === 'available') {
       const queuedPart = u.pending_check ? ' Check queued.' : '';
-      setUpdateStatusText(`ClipOCR v${u.latest} is available (installed: v${v}).${queuedPart}`, 'warn');
+      if (isSkipped) {
+        setUpdateStatusText(
+          `ClipOCR v${u.latest} is available (skipped; installed: v${v}).${queuedPart}`,
+          ''
+        );
+      } else {
+        setUpdateStatusText(
+          `ClipOCR v${u.latest} is available (installed: v${v}).${queuedPart}`,
+          'warn'
+        );
+      }
     } else if (u.state === 'failed') {
       const reason = u.reason || 'Update service unavailable';
       if (isInstallFailure) {
@@ -959,7 +1641,6 @@ if (section === 'settings') {
       setUpdateStatusText('Automatic checks are on. No check has been made yet.', '');
     }
 
-    // Visual progress bar + bytes readout lives OUTSIDE the aria-live status node.
     if (u.state === 'downloading') {
       const pct = getProgressPercent(u);
       const hasDownloaded = typeof u.downloaded_bytes === 'number' && u.downloaded_bytes >= 0;
@@ -994,7 +1675,6 @@ if (section === 'settings') {
       updateProgressText.textContent = '';
     }
 
-    // Release metadata & notes preview inside #updates (strictly textContent).
     const showDetails = Boolean(u.latest) && (
       isAvailable ||
       isInstallRetryable ||
@@ -1022,6 +1702,9 @@ if (section === 'settings') {
 
     const showInstall = canInstall && (isAvailable || isInstallRetryable);
     const showCancel = u.state === 'downloading' && Boolean(u.can_cancel);
+    const showSkip = Boolean(u.latest) && (isAvailable || isInstallRetryable) && !isSkipped;
+    const showClearSkip = isSkipped || Boolean(skippedVersion);
+    const skipLabel = u.latest ? `Skip v${u.latest}` : 'Skip version';
     const installLabel = isInstallRetryable ? 'Retry install…' : 'Install update & restart…';
     const reviewLabel = canInstall
       ? 'Release notes (opens in browser)'
@@ -1040,6 +1723,22 @@ if (section === 'settings') {
       updateCancelBtn.hidden = !showCancel;
     }
 
+    if (!showSkip && !updateSkipBtn.hidden) {
+      hideElementSafely(updateSkipBtn, updateStatusLine);
+    } else {
+      updateSkipBtn.hidden = !showSkip;
+    }
+    updateSkipBtn.textContent = skipLabel;
+
+    if (!showClearSkip && !updateClearSkipBtn.hidden) {
+      hideElementSafely(updateClearSkipBtn, updateStatusLine);
+    } else {
+      updateClearSkipBtn.hidden = !showClearSkip;
+    }
+    updateClearSkipBtn.textContent = skippedVersion
+      ? `Clear skipped version (v${skippedVersion})`
+      : 'Clear skipped version';
+
     updateReviewBtn.hidden = !hasNotesUrl;
     updateReviewBtn.textContent = reviewLabel;
 
@@ -1047,8 +1746,9 @@ if (section === 'settings') {
       updateLiveEl.setAttribute('aria-busy', isUpdateBusy(u) ? 'true' : 'false');
     }
 
-    // Top-of-Settings update banner (dismissible per version for the session).
+    // Top-of-Settings update banner: suppressed when skipped or dismissed for session.
     const showBanner = Boolean(u.latest) &&
+      !isSkipped &&
       (isAvailable || isInstallRetryable) &&
       dismissedBannerVersion !== u.latest;
     if (showBanner) {
@@ -1065,6 +1765,8 @@ if (section === 'settings') {
       updateBannerFallback.hidden = canInstall;
       updateBannerInstallBtn.hidden = !canInstall;
       updateBannerInstallBtn.textContent = installLabel;
+      updateBannerSkipBtn.hidden = !showSkip;
+      updateBannerSkipBtn.textContent = skipLabel;
       updateBannerReviewBtn.hidden = !hasNotesUrl;
       updateBannerReviewBtn.textContent = reviewLabel;
       updateBanner.hidden = false;
@@ -1152,6 +1854,7 @@ if (section === 'settings') {
   }
 
   function renderDiagnostics(diag) {
+    lastDiagnostics = diag || null;
     const sectionEl = document.getElementById('diagnostics');
     if (!diag) {
       sectionEl.hidden = true;
@@ -1168,6 +1871,12 @@ if (section === 'settings') {
       ? 'diag-err'
       : (formatted.tone === 'warn' ? 'diag-warn' : '');
 
+    const shortcutsPaused = Boolean(diag.shortcuts_paused);
+    diagShortcutsPausedLabel.hidden = !shortcutsPaused;
+    diagShortcutsPausedValue.hidden = !shortcutsPaused;
+    diagShortcutsPausedValue.textContent = shortcutsPaused ? 'Paused (resume from tray)' : '';
+    diagShortcutsPausedValue.className = shortcutsPaused ? 'diag-warn' : '';
+
     const errLabel = document.getElementById('diag-hotkey-error-label');
     const errValue = document.getElementById('diag-hotkey-error');
     const hasErr = typeof diag.hotkey_error === 'string' && diag.hotkey_error.trim().length > 0;
@@ -1176,10 +1885,44 @@ if (section === 'settings') {
     errValue.textContent = hasErr ? diag.hotkey_error : '';
     errValue.className = hasErr ? 'diag-warn' : '';
 
+    const showLinuxDiag =
+      linuxCaptureDiag &&
+      typeof linuxCaptureDiag.session === 'string' &&
+      linuxCaptureDiag.session !== 'n/a';
+    diagLinuxBackendLabel.hidden = !showLinuxDiag;
+    diagLinuxBackendValue.hidden = !showLinuxDiag;
+    if (showLinuxDiag) {
+      const toolsPart =
+        Array.isArray(linuxCaptureDiag.available_tools) && linuxCaptureDiag.available_tools.length > 0
+          ? ` (tools: ${linuxCaptureDiag.available_tools.join(', ')})`
+          : '';
+      const hintPart = linuxCaptureDiag.missing_hint ? ` — ${linuxCaptureDiag.missing_hint}` : '';
+      diagLinuxBackendValue.textContent = `${linuxCaptureDiag.backend}${toolsPart}${hintPart}`;
+      diagLinuxBackendValue.className = linuxCaptureDiag.missing_hint ? 'diag-warn' : '';
+    } else {
+      diagLinuxBackendValue.textContent = '';
+      diagLinuxBackendValue.className = '';
+    }
+
+    const showTessdata = tessdataDirs.length > 0 || isLinuxPlatform();
+    diagTessdataLabel.hidden = !showTessdata;
+    diagTessdataValue.hidden = !showTessdata;
+    if (showTessdata) {
+      diagTessdataValue.textContent = tessdataDirs.length > 0
+        ? tessdataDirs.join(', ')
+        : 'None found';
+      diagTessdataValue.className = tessdataDirs.length > 0 ? '' : 'diag-warn';
+    } else {
+      diagTessdataValue.textContent = '';
+      diagTessdataValue.className = '';
+    }
+
     const permissionMissing = typeof diag.permission_granted === 'boolean'
       ? !diag.permission_granted
       : diag.last_status === 'permission_denied';
     diagPermissionAction.hidden = !(isMacPlatform() && permissionMissing);
+
+    renderOnboardingBanner();
   }
 
   function renderEngineControl(view) {
@@ -1221,14 +1964,14 @@ if (section === 'settings') {
     const options = languages.map(language => {
       const option = document.createElement('option');
       option.value = language;
-      option.textContent = language;
+      option.textContent = formatLanguageLabel(language);
       return option;
     });
 
     if (configuredLanguage && !languages.includes(configuredLanguage)) {
       const missing = document.createElement('option');
       missing.value = configuredLanguage;
-      missing.textContent = `${configuredLanguage} (not installed)`;
+      missing.textContent = `${formatLanguageLabel(configuredLanguage)} (not installed)`;
       options.push(missing);
     } else if (options.length === 0) {
       const empty = document.createElement('option');
@@ -1243,17 +1986,62 @@ if (section === 'settings') {
     languageSelect.value = configuredLanguage || (languages[0] || '');
   }
 
-  // Full render — ONLY at load and after a successful save (the drafts
-  // have just become the persisted values at that point).
+  function applySettingsStatusLine(view, afterSave) {
+    const paused = Boolean(view.diagnostics && view.diagnostics.shortcuts_paused);
+    if (view.warning) {
+      status.className = afterSave ? 'warn' : 'err';
+      status.textContent = afterSave
+        ? `Settings saved with warning: ${view.warning}`
+        : view.warning;
+    } else if (isWaylandSession && !view.hotkey_active) {
+      status.className = afterSave ? 'ok' : '';
+      status.textContent = afterSave
+        ? '✓ Settings saved. Wayland session — use your compositor shortcut or tray Capture.'
+        : 'Wayland session — bind clipocr --capture-ocr in your compositor or use tray Capture.';
+    } else if (paused) {
+      status.className = afterSave ? 'ok' : 'warn';
+      status.textContent = afterSave
+        ? '✓ Settings saved (global shortcuts are paused in tray).'
+        : 'Global shortcuts are paused — resume from the tray menu.';
+    } else if (!view.hotkey_active) {
+      status.className = 'warn';
+      status.textContent = afterSave
+        ? 'Settings saved, but shortcut is INACTIVE — use tray Capture or choose a different shortcut.'
+        : 'Shortcut INACTIVE — use tray Capture or choose a different shortcut.';
+    } else {
+      status.className = afterSave ? 'ok' : '';
+      status.textContent = afterSave ? '✓ Settings saved.' : 'Shortcut active.';
+    }
+  }
+
+  // Full render — ONLY at load and after save/reset/import.
   function render(view) {
     currentVersion = view.version || '';
     shippedEngine = view.shipped_engine || view.config.engine || '';
+    platformOs = typeof view.platform_os === 'string' ? view.platform_os : '';
+    isWaylandSession = Boolean(view.is_wayland);
+    supportsRepeatRegion =
+      typeof view.supports_repeat_region === 'boolean'
+        ? view.supports_repeat_region
+        : !isMacPlatform();
+    linuxCaptureDiag = view.linux_capture || null;
+    tessdataDirs = Array.isArray(view.tessdata_dirs) ? view.tessdata_dirs.slice() : [];
+    onboardingCompleted = Boolean(view.config.onboarding_completed);
     installedLanguages = Array.isArray(view.languages) ? view.languages.slice() : [];
 
     document.getElementById('version').textContent = view.version ? `v${view.version}` : '';
     hotkeyInput.value = view.config.hotkey || '';
     hotkeyInput.placeholder = view.hotkey_display || formatHotkeyForPlatform(DEFAULT_HOTKEY);
-    updateHotkeyPreview();
+    hotkeyAltLinesInput.value = view.config.hotkey_alt_lines || '';
+    hotkeyAppendInput.value = view.config.hotkey_append || '';
+    hotkeyClipImageInput.value = view.config.hotkey_clipboard_image || '';
+    hotkeyRepeatRegionInput.value = view.config.hotkey_repeat_region || '';
+    updateAllHotkeyPreviews();
+
+    waylandHotkeyGuide.hidden = !isWaylandSession;
+    if (isWaylandSession) {
+      waylandBindCmd.textContent = 'clipocr --capture-ocr';
+    }
 
     renderEngineControl(view);
     renderLanguageSelect(installedLanguages, view.config.language || '');
@@ -1265,6 +2053,11 @@ if (section === 'settings') {
     );
     renderSecondaryLanguageList();
 
+    autoDetectCheckbox.checked =
+      typeof view.config.auto_detect_language === 'boolean'
+        ? view.config.auto_detect_language
+        : true;
+
     const confFixed = formatConfidenceNumber(
       typeof view.config.min_confidence === 'number' ? view.config.min_confidence : 0.5
     );
@@ -1273,14 +2066,28 @@ if (section === 'settings') {
     syncEngineDependentRows();
 
     collapseCheckbox.checked = Boolean(view.config.collapse_line_breaks);
+    smartReflowCheckbox.checked = Boolean(view.config.smart_reflow);
+    codeModeCheckbox.checked = Boolean(view.config.code_mode);
+    tableModeCheckbox.checked = Boolean(view.config.table_mode);
+    appendModeCheckbox.checked = Boolean(view.config.append_mode);
     loginCheckbox.checked = Boolean(view.config.launch_at_login);
+
+    reviewBeforeCopyCheckbox.checked = Boolean(view.config.review_before_copy);
+    pillPreviewCheckbox.checked = Boolean(view.config.pill_preview);
+    sessionHistoryCheckbox.checked = Boolean(view.config.session_history);
+    soundFeedbackCheckbox.checked = Boolean(view.config.sound_feedback);
+    pillEnabledCheckbox.checked =
+      typeof view.config.pill_enabled === 'boolean' ? view.config.pill_enabled : true;
+    pillDurationInput.value = String(clampPillDuration(view.config.pill_duration_ms));
+    syncPillDurationRow();
+    monochromeTrayCheckbox.checked = Boolean(view.config.monochrome_tray_icon);
+
     updatesAutoCheckbox.checked = Boolean(view.config.update_checks);
+    updateChannelSelect.value = view.config.update_channel === 'beta' ? 'beta' : 'stable';
 
     formLoaded = true;
     setFormInteractive(true);
 
-    // Apply update state monotonically by backend seq so save/load never
-    // regresses past a newer push event.
     applyUpdateView(view.update, view.version, { force: lastUpdateState === null });
     if (bufferedUpdateEvent) {
       const pending = bufferedUpdateEvent;
@@ -1296,17 +2103,7 @@ if (section === 'settings') {
 
     savedSnapshot = captureFormSnapshot();
     updateDirtyState();
-
-    if (view.warning) {
-      status.className = 'err';
-      status.textContent = view.warning;
-    } else if (!view.hotkey_active) {
-      status.className = 'warn';
-      status.textContent = 'Shortcut INACTIVE — use tray Capture or choose a different shortcut.';
-    } else {
-      status.className = '';
-      status.textContent = 'Shortcut active.';
-    }
+    applySettingsStatusLine(view, false);
   }
 
   function refreshPassiveState() {
@@ -1317,6 +2114,8 @@ if (section === 'settings') {
       .then(view => {
         if (disposed || reqId !== loadRequestId) return;
         currentVersion = view.version || currentVersion;
+        if (view.linux_capture) linuxCaptureDiag = view.linux_capture;
+        if (Array.isArray(view.tessdata_dirs)) tessdataDirs = view.tessdata_dirs.slice();
         applyUpdateView(view.update, view.version);
         if (diagEventSeq === diagSeqAtStart) {
           renderDiagnostics(view.diagnostics);
@@ -1326,8 +2125,6 @@ if (section === 'settings') {
   }
 
   async function initSettings() {
-    // Register event listeners BEFORE initial load_settings so no update-state
-    // or diagnostics-updated push events are missed in the startup gap.
     const updateSub = listenEvent('update-state', event => {
       if (disposed || !event || !event.payload) return;
       if (!formLoaded) {
@@ -1354,6 +2151,22 @@ if (section === 'settings') {
       renderDiagnostics(event.payload);
     });
 
+    const currentWin = getCurrentTauriWindow();
+    const closeSub =
+      currentWin && typeof currentWin.onCloseRequested === 'function'
+        ? currentWin.onCloseRequested(event => {
+            if (allowProgrammaticClose) return;
+            if (saveInFlight) {
+              event.preventDefault();
+              return;
+            }
+            if (isFormDirty()) {
+              event.preventDefault();
+              showUnsavedConfirm('close', document.activeElement);
+            }
+          })
+        : null;
+
     await Promise.all([
       updateSub
         ? updateSub
@@ -1374,6 +2187,17 @@ if (section === 'settings') {
                 if (typeof fn === 'function') fn();
               } else {
                 unlistenDiagnostics = fn;
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+      closeSub
+        ? closeSub
+            .then(fn => {
+              if (disposed) {
+                if (typeof fn === 'function') fn();
+              } else {
+                unlistenCloseRequested = fn;
               }
             })
             .catch(() => {})
@@ -1416,12 +2240,16 @@ if (section === 'settings') {
       unlistenDiagnostics();
       unlistenDiagnostics = null;
     }
+    if (typeof unlistenCloseRequested === 'function') {
+      unlistenCloseRequested();
+      unlistenCloseRequested = null;
+    }
   }
   window.addEventListener('beforeunload', cleanupSettings);
   window.addEventListener('pagehide', cleanupSettings);
 
-  openScreenRecordingBtn.addEventListener('click', () => {
-    openScreenRecordingBtn.disabled = true;
+  function triggerOpenScreenRecording(btn) {
+    btn.disabled = true;
     invoke('open_screen_recording_settings')
       .catch(error => {
         const msg = extractErrorMessage(error);
@@ -1429,8 +2257,104 @@ if (section === 'settings') {
         status.textContent = msg || 'Could not open Screen Recording settings.';
       })
       .finally(() => {
-        openScreenRecordingBtn.disabled = false;
+        btn.disabled = false;
       });
+  }
+
+  function triggerOpenWindowsLanguageSettings(btn) {
+    btn.disabled = true;
+    invoke('open_windows_language_settings')
+      .catch(error => {
+        const msg = extractErrorMessage(error);
+        setToolsStatus(msg || 'Could not open Windows Language Settings.', 'err');
+      })
+      .finally(() => {
+        btn.disabled = false;
+      });
+  }
+
+  openScreenRecordingBtn.addEventListener('click', () => triggerOpenScreenRecording(openScreenRecordingBtn));
+  onboardingScreenRecordingBtn.addEventListener('click', () => triggerOpenScreenRecording(onboardingScreenRecordingBtn));
+  openWinLangBtn.addEventListener('click', () => triggerOpenWindowsLanguageSettings(openWinLangBtn));
+  onboardingWinLangBtn.addEventListener('click', () => triggerOpenWindowsLanguageSettings(onboardingWinLangBtn));
+
+  onboardingDismissBtn.addEventListener('click', async () => {
+    onboardingDismissBtn.disabled = true;
+    try {
+      await invoke('complete_onboarding');
+      if (disposed) return;
+      onboardingCompleted = true;
+      renderOnboardingBanner();
+      if (onboardingBanner.hidden) {
+        settingsHeading.focus();
+      }
+    } catch (error) {
+      if (!disposed) {
+        status.className = 'err';
+        status.textContent = extractErrorMessage(error) || 'Could not dismiss onboarding banner.';
+      }
+    } finally {
+      onboardingDismissBtn.disabled = false;
+    }
+  });
+
+  async function handleCopyWaylandCmd(btn, feedbackEl) {
+    const ok = await copyPlainText('clipocr --capture-ocr');
+    if (feedbackEl) {
+      feedbackEl.textContent = ok ? 'Copied "clipocr --capture-ocr" to clipboard.' : 'Could not copy command.';
+    } else if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = ok ? 'Copied!' : 'Copy failed';
+      window.setTimeout(() => {
+        if (!disposed) btn.textContent = orig;
+      }, 1500);
+    }
+  }
+
+  waylandCopyCmdBtn.addEventListener('click', () => handleCopyWaylandCmd(waylandCopyCmdBtn, waylandCopyStatus));
+  onboardingWaylandCopy.addEventListener('click', () => handleCopyWaylandCmd(onboardingWaylandCopy, null));
+
+  refreshLanguagesBtn.addEventListener('click', async () => {
+    if (!formLoaded || refreshLanguagesBtn.disabled) return;
+    refreshLanguagesBtn.disabled = true;
+    const prevLabel = refreshLanguagesBtn.textContent;
+    refreshLanguagesBtn.textContent = 'Refreshing…';
+    try {
+      const res = await invoke('refresh_languages');
+      if (disposed) return;
+      const freshLangs = Array.isArray(res)
+        ? res
+        : (res && Array.isArray(res.languages) ? res.languages : null);
+      if (freshLangs) {
+        installedLanguages = freshLangs.slice();
+        if (res && Array.isArray(res.tessdata_dirs)) {
+          tessdataDirs = res.tessdata_dirs.slice();
+        }
+        if (res && res.linux_capture) {
+          linuxCaptureDiag = res.linux_capture;
+        }
+        const currentPrimary = languageSelect.value;
+        renderLanguageSelect(installedLanguages, currentPrimary);
+        renderSecondaryLanguageList();
+        updateDirtyState();
+        renderOnboardingBanner();
+        if (res && res.diagnostics) {
+          renderDiagnostics(res.diagnostics);
+        } else if (lastDiagnostics) {
+          renderDiagnostics(lastDiagnostics);
+        }
+        status.className = 'ok';
+        status.textContent = `Refreshed OCR languages (${installedLanguages.length} available).`;
+      }
+    } catch (error) {
+      if (!disposed) {
+        status.className = 'err';
+        status.textContent = extractErrorMessage(error) || 'Could not refresh OCR languages.';
+      }
+    } finally {
+      refreshLanguagesBtn.disabled = false;
+      refreshLanguagesBtn.textContent = prevLabel;
+    }
   });
 
   updateBannerDismiss.addEventListener('click', () => {
@@ -1439,6 +2363,60 @@ if (section === 'settings') {
     }
     hideElementSafely(updateBanner, settingsHeading);
   });
+
+  async function handleSkipUpdate() {
+    if (skipInFlight || !formLoaded || !lastUpdateState || !lastUpdateState.latest) return;
+    skipInFlight = true;
+    syncUpdateButtons();
+    const versionToSkip = lastUpdateState.latest;
+    try {
+      const view = await invoke('skip_update_version', { version: versionToSkip });
+      if (disposed) return;
+      if (view && typeof view === 'object') {
+        applyUpdateView(view, currentVersion, { force: true });
+      } else {
+        refreshPassiveState();
+      }
+      setTransientUpdateNotice(`Skipped ClipOCR v${versionToSkip}. You will be notified when a newer version arrives.`, '');
+    } catch (error) {
+      if (!disposed) {
+        const msg = ensureSentence(extractErrorMessage(error)) || 'Could not skip version.';
+        setTransientUpdateNotice(msg, 'err');
+      }
+    } finally {
+      skipInFlight = false;
+      if (!disposed) syncUpdateButtons();
+    }
+  }
+
+  async function handleClearSkippedUpdate() {
+    if (skipInFlight || !formLoaded) return;
+    skipInFlight = true;
+    syncUpdateButtons();
+    try {
+      const view = await invoke('clear_skipped_update');
+      if (disposed) return;
+      dismissedBannerVersion = null;
+      if (view && typeof view === 'object') {
+        applyUpdateView(view, currentVersion, { force: true });
+      } else {
+        refreshPassiveState();
+      }
+      setTransientUpdateNotice('Cleared skipped update version.', 'ok');
+    } catch (error) {
+      if (!disposed) {
+        const msg = ensureSentence(extractErrorMessage(error)) || 'Could not clear skipped version.';
+        setTransientUpdateNotice(msg, 'err');
+      }
+    } finally {
+      skipInFlight = false;
+      if (!disposed) syncUpdateButtons();
+    }
+  }
+
+  updateSkipBtn.addEventListener('click', handleSkipUpdate);
+  updateBannerSkipBtn.addEventListener('click', handleSkipUpdate);
+  updateClearSkipBtn.addEventListener('click', handleClearSkippedUpdate);
 
   updateCheckBtn.addEventListener('click', async () => {
     if (manualCheckInFlight || installPending || cancelInFlight || !formLoaded) return;
@@ -1517,9 +2495,6 @@ if (section === 'settings') {
         }
 
         if (installError) {
-          // Always surface install_update rejection unconditionally, even if
-          // a focus event from the closing native dialog triggered a passive
-          // load_settings refresh and incremented loadRequestId.
           setTransientUpdateNotice(
             `Could not install update: ${ensureSentence(installError)}`,
             'err'
@@ -1586,6 +2561,150 @@ if (section === 'settings') {
   updateReviewBtn.addEventListener('click', openUpdateReleasePage);
   updateBannerReviewBtn.addEventListener('click', openUpdateReleasePage);
 
+  // Diagnostics & Tools actions
+  testCaptureBtn.addEventListener('click', async () => {
+    if (!formLoaded || testCaptureBtn.disabled) return;
+    testCaptureBtn.disabled = true;
+    setToolsStatus('Starting test capture…', '');
+    try {
+      const out = await invoke('test_capture');
+      if (disposed) return;
+      if (out && out.status === 'copied') {
+        setToolsStatus(`Test capture copied ${out.chars} characters.`, 'ok');
+      } else if (out && out.status) {
+        const reasonPart = out.reason ? ` (${out.reason})` : '';
+        const tone = out.status === 'failed' || out.status === 'permission_denied' ? 'err' : 'warn';
+        setToolsStatus(`Test capture outcome: ${out.status}${reasonPart}.`, tone);
+      } else {
+        setToolsStatus('Test capture finished.', 'ok');
+      }
+    } catch (error) {
+      if (!disposed) {
+        setToolsStatus(extractErrorMessage(error) || 'Test capture failed.', 'err');
+      }
+    } finally {
+      testCaptureBtn.disabled = false;
+    }
+  });
+
+  copyDiagnosticsBtn.addEventListener('click', async () => {
+    if (!formLoaded || copyDiagnosticsBtn.disabled) return;
+    copyDiagnosticsBtn.disabled = true;
+    try {
+      await invoke('copy_diagnostics');
+      if (!disposed) {
+        setToolsStatus('Copied privacy-safe diagnostics summary to clipboard.', 'ok');
+      }
+    } catch (error) {
+      if (!disposed) {
+        setToolsStatus(extractErrorMessage(error) || 'Could not copy diagnostics.', 'err');
+      }
+    } finally {
+      copyDiagnosticsBtn.disabled = false;
+    }
+  });
+
+  revealConfigDirBtn.addEventListener('click', async () => {
+    if (!formLoaded || revealConfigDirBtn.disabled) return;
+    revealConfigDirBtn.disabled = true;
+    try {
+      const openedPath = await invoke('reveal_config_dir');
+      if (!disposed) {
+        const suffix = typeof openedPath === 'string' && openedPath.trim()
+          ? ` (${openedPath.trim()})`
+          : '';
+        setToolsStatus(`Opened configuration directory${suffix}.`, 'ok');
+      }
+    } catch (error) {
+      if (!disposed) {
+        setToolsStatus(extractErrorMessage(error) || 'Could not open configuration directory.', 'err');
+      }
+    } finally {
+      revealConfigDirBtn.disabled = false;
+    }
+  });
+
+  exportConfigBtn.addEventListener('click', async () => {
+    if (!formLoaded || exportConfigBtn.disabled) return;
+    exportConfigBtn.disabled = true;
+    try {
+      const res = await invoke('export_config');
+      if (disposed) return;
+      if (res === false || res === null || res === 'cancelled') {
+        setToolsStatus('Config export cancelled.', '');
+      } else {
+        setToolsStatus('Exported configuration.', 'ok');
+      }
+    } catch (error) {
+      if (!disposed) {
+        setToolsStatus(extractErrorMessage(error) || 'Could not export configuration.', 'err');
+      }
+    } finally {
+      exportConfigBtn.disabled = false;
+    }
+  });
+
+  importConfigBtn.addEventListener('click', async () => {
+    if (!formLoaded || importConfigBtn.disabled) return;
+    importConfigBtn.disabled = true;
+    try {
+      const res = await invoke('import_config');
+      if (disposed) return;
+      if (res && typeof res === 'object' && res.config) {
+        loadRequestId += 1;
+        render(res);
+        setToolsStatus('Imported configuration and applied settings.', 'ok');
+      } else if (res === null || res === false) {
+        setToolsStatus('Config import cancelled.', '');
+      } else {
+        refreshPassiveState();
+        setToolsStatus('Imported configuration.', 'ok');
+      }
+    } catch (error) {
+      if (!disposed) {
+        setToolsStatus(extractErrorMessage(error) || 'Could not import configuration.', 'err');
+      }
+    } finally {
+      importConfigBtn.disabled = false;
+    }
+  });
+
+  resetSettingsBtn.addEventListener('click', () => {
+    if (!formLoaded || saveInFlight) return;
+    resetConfirmEl.hidden = false;
+    resetConfirmCancelBtn.focus();
+  });
+
+  resetConfirmCancelBtn.addEventListener('click', () => {
+    resetConfirmEl.hidden = true;
+    resetSettingsBtn.focus();
+  });
+
+  resetConfirmApplyBtn.addEventListener('click', async () => {
+    if (!formLoaded || saveInFlight) return;
+    resetConfirmApplyBtn.disabled = true;
+    resetConfirmCancelBtn.disabled = true;
+    try {
+      const view = await invoke('reset_settings');
+      if (disposed) return;
+      resetConfirmEl.hidden = true;
+      if (view && typeof view === 'object' && view.config) {
+        loadRequestId += 1;
+        render(view);
+      }
+      setToolsStatus('Settings reset to defaults.', 'ok');
+      status.className = 'ok';
+      status.textContent = '✓ Settings reset to defaults.';
+    } catch (error) {
+      if (!disposed) {
+        setToolsStatus(extractErrorMessage(error) || 'Could not reset settings.', 'err');
+      }
+    } finally {
+      resetConfirmApplyBtn.disabled = false;
+      resetConfirmCancelBtn.disabled = false;
+    }
+  });
+
   async function saveSettings(options) {
     const focusSaveButton = !options || options.focusSaveButton !== false;
     if (!formLoaded || saveInFlight) return false;
@@ -1596,42 +2715,16 @@ if (section === 'settings') {
     status.className = '';
     status.textContent = 'Saving…';
 
-    const primaryLanguage = languageSelect.value;
-    const secondaryLanguages = getSelectedSecondaryList();
-    const minConfidence = Number(formatConfidenceNumber(minConfidenceInput.value));
-
     try {
       const view = await invoke('save_settings', {
-        config: {
-          hotkey: hotkeyInput.value,
-          engine: getActiveEngine(),
-          language: primaryLanguage,
-          secondary_languages: secondaryLanguages,
-          min_confidence: minConfidence,
-          collapse_line_breaks: collapseCheckbox.checked,
-          launch_at_login: loginCheckbox.checked,
-          update_checks: updatesAutoCheckbox.checked,
-        },
+        config: buildConfigPayload(),
       });
       if (disposed) return false;
-      // Advance loadRequestId so any passive refresh started before save
-      // completed cannot overwrite the newly saved state.
       loadRequestId += 1;
       render(view);
-      if (view.warning) {
-        status.className = 'warn';
-        status.textContent = `Settings saved with warning: ${view.warning}`;
-      } else if (!view.hotkey_active) {
-        status.className = 'warn';
-        status.textContent = 'Settings saved, but shortcut is INACTIVE — use tray Capture or choose a different shortcut.';
-      } else {
-        status.className = 'ok';
-        status.textContent = '✓ Settings saved.';
-      }
+      applySettingsStatusLine(view, true);
       return true;
     } catch (error) {
-      // Surface the real reason only — no internal ids or window URL.
-      // The user's edits stay in the form untouched.
       const message = extractErrorMessage(error);
       status.className = 'err';
       status.textContent = `${message || 'Could not save settings.'} Your changes have not been saved.`;

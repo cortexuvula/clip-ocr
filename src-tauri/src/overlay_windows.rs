@@ -43,12 +43,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, GWLP_USERDATA,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetWindowLongPtrW, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, GWLP_USERDATA,
     HWND_TOPMOST, IDC_CROSS, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -57,8 +60,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::OVERLAY_SELECT_TIMEOUT;
-use crate::core::{CaptureError, Failure};
-use crate::geometry::{constrained_drag, monitor_local_crop, CaptureRect};
+use crate::core::{CaptureError, CapturedImage, Failure};
+use crate::geometry::{
+    constrained_drag, crop_rgba_opaque, monitor_local_crop, rgba_to_frozen_bgra_layers,
+    translate_drag_clamped, CaptureRect, FrozenBgraLayers,
+};
 
 /// Dimming alpha for the overlay background (~47% black).
 const DIM_ALPHA: u8 = 120;
@@ -67,12 +73,30 @@ const ACCENT: [u8; 4] = [0x41, 0xFF, 0x00, 0xFF]; // B, G, R, A
 /// Readout background (near-black), BGRA.
 const READOUT_BG: [u8; 4] = [0x28, 0x28, 0x28, 0xFF];
 
+/// Pre-captured per-monitor RGBA8 frame used to freeze tooltips, dropdowns,
+/// and live video while the user drags a selection rectangle.
+pub struct FrozenMonitorFrame {
+    pub monitor: HMONITOR,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Result of a completed region selection on a specific monitor, already
 /// mapped to monitor-local physical pixels under `PER_MONITOR_AWARE_V2`.
 pub struct SelectedMonitorRegion {
     pub monitor: HMONITOR,
+    pub monitor_rect: CaptureRect,
     pub local: CaptureRect,
     pub excluded_from_capture: bool,
+    /// Present when frozen-screen capture succeeded: cropped directly from the
+    /// pre-captured frame in RAM so no post-selection WGC grab is needed.
+    pub frozen_crop: Option<CapturedImage>,
+}
+
+fn is_vkey_down(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: GetAsyncKeyState takes only a virtual key code and reads async key state.
+    ((unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16) & 0x8000) != 0
 }
 
 /// Convert a BGRA pixel (`[B, G, R, A]`) to a Win32 `COLORREF` (`0x00BBGGRR`).
@@ -217,11 +241,19 @@ struct Scratch {
     last_sel: Option<(i32, i32, i32, i32)>,
     prev_sel_rect: Option<PixelRect>,
     prev_readout_rect: Option<PixelRect>,
+    frozen_bright: Option<Vec<[u8; 4]>>,
+    frozen_dimmed: Option<Vec<[u8; 4]>>,
 }
 
 impl Scratch {
     /// SAFETY: `mon_dc` must be a valid screen DC; dimensions > 0.
-    unsafe fn new(mon_dc: HDC, w: i32, h: i32, scale: f64) -> Option<Self> {
+    unsafe fn new(
+        mon_dc: HDC,
+        w: i32,
+        h: i32,
+        scale: f64,
+        frozen_layers: Option<FrozenBgraLayers>,
+    ) -> Option<Self> {
         if mon_dc.is_invalid() || w <= 0 || h <= 0 {
             return None;
         }
@@ -282,6 +314,10 @@ impl Scratch {
         } else {
             (None, None)
         };
+        let (frozen_bright, frozen_dimmed) = match frozen_layers {
+            Some((b, d)) => (Some(b), Some(d)),
+            None => (None, None),
+        };
         Some(Scratch {
             mem_dc,
             dib,
@@ -295,6 +331,8 @@ impl Scratch {
             last_sel: None,
             prev_sel_rect: None,
             prev_readout_rect: None,
+            frozen_bright,
+            frozen_dimmed,
         })
     }
 
@@ -308,6 +346,26 @@ impl Scratch {
                 self.w as usize * self.h as usize,
             )
         }
+    }
+
+    /// Split-borrow the DIB slice alongside the optional frozen bright/dimmed
+    /// BGRA backing layers.
+    fn pixels_and_frozen(&mut self) -> (&mut [[u8; 4]], Option<(&[[u8; 4]], &[[u8; 4]])>) {
+        // SAFETY: `self.base` points to the Win32 DIB memory, completely
+        // disjoint from the heap Vecs in `frozen_bright` / `frozen_dimmed`.
+        let px = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.base as *mut [u8; 4],
+                self.w as usize * self.h as usize,
+            )
+        };
+        let frozen = match (&self.frozen_bright, &self.frozen_dimmed) {
+            (Some(b), Some(d)) if b.len() == px.len() && d.len() == px.len() => {
+                Some((b.as_slice(), d.as_slice()))
+            }
+            _ => None,
+        };
+        (px, frozen)
     }
 }
 
@@ -344,6 +402,12 @@ struct Shared {
     drag: Option<(usize, (f64, f64))>,
     /// Current logical drag point, monitor-relative.
     cur: (f64, f64),
+    /// Last raw mouse position in monitor-local logical coordinates (used for
+    /// Spacebar-drag translation deltas).
+    last_mouse: (f64, f64),
+    /// True after Spacebar reposition or Arrow-key nudge so `WM_LBUTTONUP`
+    /// keeps the exact adjusted box instead of snapping back to raw cursor coords.
+    repositioned: bool,
     /// Monitor needing a coalesced redraw after draining pending `WM_MOUSEMOVE`.
     dirty_monitor: Option<usize>,
     done: Option<Outcome>,
@@ -380,13 +444,62 @@ fn cancel_overlay(shared: &mut Shared) -> bool {
     had_drag
 }
 
+/// Update drag state from a `WM_MOUSEMOVE`. When `space_down` is true, move
+/// the whole selection rectangle by the cursor delta clamped to monitor bounds.
+fn apply_mouse_move(shared: &mut Shared, hwnd: HWND, lparam: LPARAM, space_down: bool) {
+    if let Some((idx, start)) = shared.drag {
+        if shared.hwnds.get(idx).copied() == Some(hwnd) {
+            let mon = shared.monitors[idx];
+            let (px, py) = mouse_lparam(lparam);
+            let pt = (f64::from(px) / mon.scale, f64::from(py) / mon.scale);
+            if space_down {
+                let dx = pt.0 - shared.last_mouse.0;
+                let dy = pt.1 - shared.last_mouse.1;
+                let max_w = f64::from(mon.rect.width) / mon.scale;
+                let max_h = f64::from(mon.rect.height) / mon.scale;
+                let (new_start, new_cur) =
+                    translate_drag_clamped(start, shared.cur, dx, dy, max_w, max_h);
+                shared.drag = Some((idx, new_start));
+                shared.cur = new_cur;
+                shared.repositioned = true;
+            } else {
+                shared.cur = pt;
+                shared.repositioned = false;
+            }
+            shared.last_mouse = pt;
+            // Coalesce rapid mouse moves: the pump redraws once
+            // after draining the current PeekMessageW batch.
+            shared.dirty_monitor = Some(idx);
+        }
+    }
+}
+
+/// Nudge an active selection rectangle by `(dx_px, dy_px)` physical pixels
+/// (clamped to the origin monitor), returning the affected monitor index.
+fn nudge_active_drag(shared: &mut Shared, dx_px: i32, dy_px: i32) -> Option<usize> {
+    let (idx, start) = shared.drag?;
+    let mon = *shared.monitors.get(idx)?;
+    let dx = f64::from(dx_px) / mon.scale;
+    let dy = f64::from(dy_px) / mon.scale;
+    let max_w = f64::from(mon.rect.width) / mon.scale;
+    let max_h = f64::from(mon.rect.height) / mon.scale;
+    let (new_start, new_cur) = translate_drag_clamped(start, shared.cur, dx, dy, max_w, max_h);
+    shared.drag = Some((idx, new_start));
+    shared.cur = new_cur;
+    shared.repositioned = true;
+    shared.dirty_monitor = Some(idx);
+    Some(idx)
+}
+
 /// Process `WM_LBUTTONUP` against `Shared`. Returns `true` when an active drag
 /// finished (caller must call `ReleaseCapture`), or `false` for a stray
 /// button-up when no drag is active (e.g. after `WM_CAPTURECHANGED`).
 fn finish_left_button_up(shared: &mut Shared, hwnd: HWND, lparam: LPARAM) -> bool {
     if let Some((idx, start)) = shared.drag.take() {
         let mon = shared.monitors[idx];
-        if shared.hwnds.get(idx).copied() == Some(hwnd) {
+        let was_repositioned = shared.repositioned;
+        shared.repositioned = false;
+        if !was_repositioned && shared.hwnds.get(idx).copied() == Some(hwnd) {
             let (px, py) = mouse_lparam(lparam);
             shared.cur = (f64::from(px) / mon.scale, f64::from(py) / mon.scale);
         }
@@ -448,6 +561,8 @@ unsafe extern "system" fn overlay_wndproc(
                 let pt = (f64::from(px) / scale, f64::from(py) / scale);
                 shared.drag = Some((idx, pt));
                 shared.cur = pt;
+                shared.last_mouse = pt;
+                shared.repositioned = false;
                 shared.dirty_monitor = None;
                 idx
             };
@@ -458,17 +573,9 @@ unsafe extern "system" fn overlay_wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let space_down = is_vkey_down(VK_SPACE);
             if let Ok(mut shared) = shared_cell.try_borrow_mut() {
-                if let Some((idx, _)) = shared.drag {
-                    if shared.hwnds.get(idx).copied() == Some(hwnd) {
-                        let scale = shared.monitors[idx].scale;
-                        let (px, py) = mouse_lparam(lparam);
-                        shared.cur = (f64::from(px) / scale, f64::from(py) / scale);
-                        // Coalesce rapid mouse moves: the pump redraws once
-                        // after draining the current PeekMessageW batch.
-                        shared.dirty_monitor = Some(idx);
-                    }
-                }
+                apply_mouse_move(&mut shared, hwnd, lparam, space_down);
             }
             LRESULT(0)
         }
@@ -522,11 +629,8 @@ unsafe extern "system" fn overlay_wndproc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            // Esc. Best effort: only received when an overlay has keyboard
-            // focus (select_region_inner raises the first one); right-click
-            // is the always-available cancel.
-            if wparam.0 as u16 == 0x1B {
-                /* VK_ESCAPE */
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
                 let had_drag = {
                     let Ok(mut shared) = shared_cell.try_borrow_mut() else {
                         return LRESULT(0);
@@ -535,6 +639,26 @@ unsafe extern "system" fn overlay_wndproc(
                 };
                 if had_drag {
                     let _ = unsafe { ReleaseCapture() };
+                }
+            } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 || vk == VK_DOWN.0 {
+                let step = if is_vkey_down(VK_SHIFT) { 10 } else { 1 };
+                let (dx, dy) = if vk == VK_LEFT.0 {
+                    (-step, 0)
+                } else if vk == VK_RIGHT.0 {
+                    (step, 0)
+                } else if vk == VK_UP.0 {
+                    (0, -step)
+                } else {
+                    (0, step)
+                };
+                let nudged = {
+                    let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    nudge_active_drag(&mut shared, dx, dy)
+                };
+                if let Some(idx) = nudged {
+                    redraw(shared_cell, idx);
                 }
             }
             LRESULT(0)
@@ -657,6 +781,13 @@ fn fill_rect(px: &mut [[u8; 4]], stride: usize, r: PixelRect, color: [u8; 4]) {
     }
 }
 
+fn copy_rect(dst: &mut [[u8; 4]], src: &[[u8; 4]], stride: usize, r: PixelRect) {
+    for y in r.y0..r.y1 {
+        let row_off = y * stride;
+        dst[row_off + r.x0..row_off + r.x1].copy_from_slice(&src[row_off + r.x0..row_off + r.x1]);
+    }
+}
+
 /// Paint the DIB incrementally: dim on first paint, restore only the previous
 /// selection + readout rects on updates, then punch the transparent hole,
 /// accent border, and DPI-scaled clipped `W × H` readout box.
@@ -741,23 +872,40 @@ fn draw_layer(
     });
 
     let text_draw = {
-        let px = scratch.pixels();
+        let (px, frozen) = scratch.pixels_and_frozen();
         if full_paint {
-            // Initial dim fill across the whole monitor DIB.
-            px.fill([0, 0, 0, DIM_ALPHA]);
+            // Initial dim fill across the whole monitor DIB (frozen dimmed
+            // frame when pre-captured, else translucent dim).
+            if let Some((_, dimmed)) = frozen {
+                px.copy_from_slice(dimmed);
+            } else {
+                px.fill([0, 0, 0, DIM_ALPHA]);
+            }
         } else {
             // Incremental update: restore only previously modified regions.
             if let Some(r) = prev_sel_rect {
-                fill_rect(px, w, r, [0, 0, 0, DIM_ALPHA]);
+                if let Some((_, dimmed)) = frozen {
+                    copy_rect(px, dimmed, w, r);
+                } else {
+                    fill_rect(px, w, r, [0, 0, 0, DIM_ALPHA]);
+                }
             }
             if let Some(r) = prev_readout_rect {
-                fill_rect(px, w, r, [0, 0, 0, DIM_ALPHA]);
+                if let Some((_, dimmed)) = frozen {
+                    copy_rect(px, dimmed, w, r);
+                } else {
+                    fill_rect(px, w, r, [0, 0, 0, DIM_ALPHA]);
+                }
             }
         }
 
         if let Some((sel_rect, readout_rect, wide_chars, pad_x, pad_y)) = valid_sel {
-            // Transparent hole (selection interior).
-            fill_rect(px, w, sel_rect, [0, 0, 0, 0]);
+            // Selection interior: bright frozen pixels when frozen, else transparent hole.
+            if let Some((bright, _)) = frozen {
+                copy_rect(px, bright, w, sel_rect);
+            } else {
+                fill_rect(px, w, sel_rect, [0, 0, 0, 0]);
+            }
             // Opaque accent border strips strictly clamped inside `sel_rect`
             // so restoring `prev_sel_rect` always erases 100% of border pixels.
             let b = border_px(scale) as usize;
@@ -935,7 +1083,7 @@ impl Win32RegionSelector {
     /// messages; callers run it on a blocking thread, matching the existing
     /// picker flow.
     pub fn select_region(&self) -> Result<Option<CaptureRect>, Failure> {
-        let result = self.select_region_with_dpi()?;
+        let result = self.select_region_with_dpi(None)?;
         match result {
             Some((rect, region)) => {
                 if !region.excluded_from_capture {
@@ -954,7 +1102,17 @@ impl Win32RegionSelector {
     /// decide between `DwmFlush()` and `OVERLAY_HIDE_GRACE` based on
     /// `excluded_from_capture`.
     pub fn select_region_on_monitor(&self) -> Result<Option<SelectedMonitorRegion>, CaptureError> {
-        match self.select_region_with_dpi() {
+        self.select_region_on_monitor_with_frozen(None)
+    }
+
+    /// Like [`Self::select_region_on_monitor`], optionally displaying
+    /// pre-captured per-monitor frozen frames and cropping directly from RAM
+    /// (dropping all frozen frames immediately on completion, cancel, or error).
+    pub fn select_region_on_monitor_with_frozen(
+        &self,
+        frozen: Option<Vec<FrozenMonitorFrame>>,
+    ) -> Result<Option<SelectedMonitorRegion>, CaptureError> {
+        match self.select_region_with_dpi(frozen) {
             Ok(Some((_, region))) => Ok(Some(region)),
             Ok(None) => Ok(None),
             Err(e) => Err(CaptureError::Failed(e)),
@@ -963,15 +1121,19 @@ impl Win32RegionSelector {
 
     fn select_region_with_dpi(
         &self,
+        frozen: Option<Vec<FrozenMonitorFrame>>,
     ) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
         // Force physical-pixel coordinates on this thread for the whole
         // interaction, regardless of the host process's DPI awareness.
         // RAII guard restores the previous context on every exit / unwind.
         let _dpi_guard = DpiContextGuard::enter_per_monitor_v2();
-        self.select_region_inner()
+        self.select_region_inner(frozen)
     }
 
-    fn select_region_inner(&self) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
+    fn select_region_inner(
+        &self,
+        frozen: Option<Vec<FrozenMonitorFrame>>,
+    ) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
         let monitors: Vec<MonEntry> = enumerate_monitors()?
             .into_iter()
             .map(|(hmon, rect)| MonEntry {
@@ -980,6 +1142,45 @@ impl Win32RegionSelector {
                 scale: monitor_scale(hmon),
             })
             .collect();
+
+        // Align optional pre-captured frozen frames with enumerated monitors.
+        // Only enable frozen mode when EVERY monitor has a matching frame so
+        // multi-monitor dimming stays visually consistent; otherwise drop all
+        // pre-captured frames immediately and fall back to live overlay + WGC.
+        let mut mon_frozen: Vec<Option<FrozenMonitorFrame>> =
+            (0..monitors.len()).map(|_| None).collect();
+        let mut mon_layers: Vec<Option<FrozenBgraLayers>> =
+            (0..monitors.len()).map(|_| None).collect();
+        if let Some(frames) = frozen {
+            let mut matched = 0usize;
+            for frame in frames {
+                if let Some((idx, mon)) = monitors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.hmon == frame.monitor)
+                {
+                    if mon_frozen[idx].is_none()
+                        && frame.width == mon.rect.width
+                        && frame.height == mon.rect.height
+                    {
+                        if let Some(layers) = rgba_to_frozen_bgra_layers(
+                            frame.width,
+                            frame.height,
+                            &frame.rgba,
+                            DIM_ALPHA,
+                        ) {
+                            mon_frozen[idx] = Some(frame);
+                            mon_layers[idx] = Some(layers);
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+            if matched != monitors.len() {
+                mon_frozen.iter_mut().for_each(|slot| *slot = None);
+                mon_layers.iter_mut().for_each(|slot| *slot = None);
+            }
+        }
 
         // SAFETY: module handle of our own process.
         let hinstance =
@@ -1002,6 +1203,8 @@ impl Win32RegionSelector {
             hwnds: Vec::new(),
             drag: None,
             cur: (0.0, 0.0),
+            last_mouse: (0.0, 0.0),
+            repositioned: false,
             dirty_monitor: None,
             done: None,
         });
@@ -1025,8 +1228,10 @@ impl Win32RegionSelector {
             // with Failure::Capture instead of entering an invisible 120 s
             // modal pump if GDI allocation fails.
             // SAFETY: screen DC validated above; monitor dimensions > 0.
-            let scratch = unsafe { Scratch::new(screen_dc.0, mon_w, mon_h, mon.scale) }
-                .ok_or(Failure::Capture)?;
+            let scratch = unsafe {
+                Scratch::new(screen_dc.0, mon_w, mon_h, mon.scale, mon_layers[idx].take())
+            }
+            .ok_or(Failure::Capture)?;
             // SAFETY: class registered above; ex-style/tool/topmost keeps
             // the overlay off the taskbar and above normal windows.
             let hwnd = unsafe {
@@ -1095,16 +1300,27 @@ impl Win32RegionSelector {
 
         // Message pump, bounded by the deadline. MsgWait + Peek avoids both
         // a busy loop and the GetMessage-cannot-be-unblocked problem.
+        // Also poll GetAsyncKeyState(VK_ESCAPE) so Esc reliably cancels even
+        // when Windows refuses SetForegroundWindow, and poll arrow keys when
+        // unfocused for 1 px / Shift+10 px nudging.
         let deadline = Instant::now() + OVERLAY_SELECT_TIMEOUT;
         let mut msg = MSG::default();
+        let mut esc_was_down = is_vkey_down(VK_ESCAPE);
+        let mut prev_arrows = [
+            is_vkey_down(VK_LEFT),
+            is_vkey_down(VK_RIGHT),
+            is_vkey_down(VK_UP),
+            is_vkey_down(VK_DOWN),
+        ];
         while shared.borrow().done.is_none() {
             if Instant::now() >= deadline {
                 shared.borrow_mut().done = Some(Outcome::TimedOut);
                 break;
             }
-            // SAFETY: no handles; wake on any input for this thread.
+            // SAFETY: no handles; wake on any input for this thread, or every
+            // 25 ms to service async Escape / unfocused arrow-key polling.
             unsafe {
-                MsgWaitForMultipleObjectsEx(Some(&[]), 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                MsgWaitForMultipleObjectsEx(Some(&[]), 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
             // SAFETY: msg buffer valid for the call.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1129,6 +1345,40 @@ impl Win32RegionSelector {
                 }
             }
             if shared.borrow().done.is_none() {
+                let esc_now = is_vkey_down(VK_ESCAPE);
+                if esc_now && !esc_was_down {
+                    let had_drag = {
+                        let mut s = shared.borrow_mut();
+                        cancel_overlay(&mut s)
+                    };
+                    if had_drag {
+                        let _ = unsafe { ReleaseCapture() };
+                    }
+                    break;
+                }
+                esc_was_down = esc_now;
+
+                // SAFETY: read-only query for foreground HWND.
+                let fg = unsafe { GetForegroundWindow() };
+                let overlay_focused = shared.borrow().hwnds.contains(&fg);
+                let cur_arrows = [
+                    is_vkey_down(VK_LEFT),
+                    is_vkey_down(VK_RIGHT),
+                    is_vkey_down(VK_UP),
+                    is_vkey_down(VK_DOWN),
+                ];
+                if !overlay_focused {
+                    let step = if is_vkey_down(VK_SHIFT) { 10 } else { 1 };
+                    let deltas = [(-step, 0), (step, 0), (0, -step), (0, step)];
+                    for (i, &(dx, dy)) in deltas.iter().enumerate() {
+                        if cur_arrows[i] && !prev_arrows[i] {
+                            let mut s = shared.borrow_mut();
+                            let _ = nudge_active_drag(&mut s, dx, dy);
+                        }
+                    }
+                }
+                prev_arrows = cur_arrows;
+
                 let dirty = shared.borrow_mut().dirty_monitor.take();
                 if let Some(idx) = dirty {
                     redraw(&shared, idx);
@@ -1143,8 +1393,10 @@ impl Win32RegionSelector {
         // destroys settle, so no overlay pixel can land in the capture.
         let hwnds = overlay_guard.teardown();
         pump_until_settled(&hwnds, &mut msg);
+        // Immediately drop per-monitor DIBs and frozen BGRA backing layers.
+        shared.borrow_mut().scratch.clear();
 
-        match outcome {
+        let result = match outcome {
             Some(Outcome::Selected(rect)) => {
                 // Defensive double-check against the tested pure mapping: a
                 // clamped selection must be fully inside one monitor. Fail
@@ -1152,18 +1404,34 @@ impl Win32RegionSelector {
                 let s = shared.borrow();
                 let rects: Vec<CaptureRect> = s.monitors.iter().map(|m| m.rect).collect();
                 let (idx, local) = monitor_local_crop(&rects, rect).ok_or(Failure::Capture)?;
+                let frozen_crop = mon_frozen
+                    .get_mut(idx)
+                    .and_then(Option::take)
+                    .and_then(|f| {
+                        crop_rgba_opaque(f.width, f.height, &f.rgba, local).map(|pixels| {
+                            CapturedImage::Rgba {
+                                width: local.width,
+                                height: local.height,
+                                pixels,
+                            }
+                        })
+                    });
                 Ok(Some((
                     rect,
                     SelectedMonitorRegion {
                         monitor: s.monitors[idx].hmon,
+                        monitor_rect: s.monitors[idx].rect,
                         local,
                         excluded_from_capture,
+                        frozen_crop,
                     },
                 )))
             }
             Some(Outcome::Cancelled) => Ok(None),
             Some(Outcome::TimedOut) | None => Err(Failure::Timeout),
-        }
+        };
+        drop(mon_frozen);
+        result
     }
 }
 
@@ -1385,6 +1653,8 @@ mod tests {
             hwnds: vec![hwnd],
             drag: None,
             cur: (0.0, 0.0),
+            last_mouse: (0.0, 0.0),
+            repositioned: false,
             dirty_monitor: None,
             done: None,
         };
@@ -1424,6 +1694,8 @@ mod tests {
             hwnds: vec![h1, h2],
             drag: Some((0, (1.0, 2.0))),
             cur: (1.0, 2.0),
+            last_mouse: (1.0, 2.0),
+            repositioned: false,
             dirty_monitor: None,
             done: None,
         });
@@ -1468,6 +1740,8 @@ mod tests {
             hwnds: Vec::new(),
             drag: Some((0, (1.0, 2.0))),
             cur: (1.0, 2.0),
+            last_mouse: (1.0, 2.0),
+            repositioned: false,
             dirty_monitor: None,
             done: None,
         });
@@ -1502,6 +1776,8 @@ mod tests {
             hwnds: Vec::new(),
             drag: Some((0, (10.0, 20.0))),
             cur: (30.0, 40.0),
+            last_mouse: (30.0, 40.0),
+            repositioned: false,
             dirty_monitor: Some(0),
             done: None,
         };
@@ -1521,5 +1797,55 @@ mod tests {
         shared.done = Some(Outcome::Selected(rect));
         assert!(!cancel_overlay(&mut shared));
         assert_eq!(shared.done, Some(Outcome::Selected(rect)));
+    }
+
+    #[test]
+    fn spacebar_reposition_and_arrow_nudge_preserve_box_size_and_commit_on_mouseup() {
+        let hwnd = HWND(std::ptr::without_provenance_mut(0x2222));
+        let mon = MonEntry {
+            hmon: HMONITOR(std::ptr::without_provenance_mut(0x3333)),
+            rect: CaptureRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            scale: 1.0,
+        };
+        let mut shared = Shared {
+            monitors: vec![mon],
+            scratch: Vec::new(),
+            hwnds: vec![hwnd],
+            drag: Some((0, (10.0, 20.0))),
+            cur: (110.0, 70.0),
+            last_mouse: (110.0, 70.0),
+            repositioned: false,
+            dirty_monitor: None,
+            done: None,
+        };
+        // Hold Spacebar and move cursor by (+40, +30).
+        let lp_move =
+            LPARAM(((150i32 as u16 as usize) | ((100i32 as u16 as usize) << 16)) as isize);
+        apply_mouse_move(&mut shared, hwnd, lp_move, true);
+        assert_eq!(shared.drag, Some((0, (50.0, 50.0))));
+        assert_eq!(shared.cur, (150.0, 100.0));
+        assert!(shared.repositioned);
+
+        // Nudge by (+10, -1) physical pixels (Shift+Right, Up).
+        assert_eq!(nudge_active_drag(&mut shared, 10, -1), Some(0));
+        assert_eq!(shared.drag, Some((0, (60.0, 49.0))));
+        assert_eq!(shared.cur, (160.0, 99.0));
+
+        // Release mouse at old cursor pos: repositioned rect must NOT snap back.
+        assert!(finish_left_button_up(&mut shared, hwnd, lp_move));
+        assert_eq!(
+            shared.done,
+            Some(Outcome::Selected(CaptureRect {
+                x: 60,
+                y: 49,
+                width: 100,
+                height: 50,
+            }))
+        );
     }
 }

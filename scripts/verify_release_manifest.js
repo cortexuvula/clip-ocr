@@ -9,9 +9,16 @@ const path = require('path');
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024;
+const DEFAULT_MAX_NOTES_CHARS = 1000;
 const STRICT_SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-const STRICT_TAG_RE =
-  /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+// SemVer 2.0.0 with optional prerelease (numeric IDs disallow leading zeros; no +build).
+const PRERELEASE_IDENT = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
+const SEMVER_WITH_PRERELEASE_RE = new RegExp(
+  `^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-${PRERELEASE_IDENT}(\\.${PRERELEASE_IDENT})*)?$`
+);
+const STRICT_TAG_RE = new RegExp(
+  `^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-${PRERELEASE_IDENT}(\\.${PRERELEASE_IDENT})*)?$`
+);
 const STRICT_B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const RFC3339_RE =
   /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[Tt]([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)?([Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
@@ -250,8 +257,98 @@ function isStrictSemver(version) {
   return typeof version === 'string' && STRICT_SEMVER_RE.test(version);
 }
 
+function isValidSemver(version, { allowPrerelease = false } = {}) {
+  if (typeof version !== 'string') return false;
+  return allowPrerelease
+    ? SEMVER_WITH_PRERELEASE_RE.test(version)
+    : STRICT_SEMVER_RE.test(version);
+}
+
 function isValidReleaseTag(tag) {
   return typeof tag === 'string' && STRICT_TAG_RE.test(tag);
+}
+
+/**
+ * Convert release notes (markdown or plain text) into bounded plain text
+ * (<= maxChars Unicode code points, control chars stripped except \n/\t),
+ * matching `src-tauri/src/update.rs::sanitize_notes`.
+ */
+function sanitizePlainNotes(raw, maxChars = DEFAULT_MAX_NOTES_CHARS) {
+  if (typeof raw !== 'string') return null;
+  let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  // Strip common markdown decorations while keeping readable structure.
+  text = text
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/^#{1,6}\s+(.+)$/gm, '$1:')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1');
+  // Strip ASCII/Unicode control chars except newline and tab.
+  let cleaned = '';
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    const isCtrl = (cp >= 0x00 && cp <= 0x1f) || (cp >= 0x7f && cp <= 0x9f);
+    if (!isCtrl || ch === '\n' || ch === '\t') {
+      cleaned += ch;
+    }
+  }
+  // Collapse runs of 3+ blank lines.
+  cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trim();
+  if (!cleaned) return null;
+  const chars = Array.from(cleaned);
+  if (chars.length <= maxChars) {
+    return cleaned;
+  }
+  const truncated = chars.slice(0, Math.max(1, maxChars - 1)).join('').replace(/\s+$/, '');
+  return `${truncated}…`;
+}
+
+/**
+ * Extract the release section for `version` (e.g. "0.9.0", "v0.9.0", or "0.9.0-rc.1")
+ * from a Keep-a-Changelog formatted `CHANGELOG.md`.
+ * Returns `{ markdown, plainText }` or `null` when the version section is absent or empty.
+ */
+function extractChangelogNotes(changelogText, version, { maxChars = DEFAULT_MAX_NOTES_CHARS } = {}) {
+  if (typeof changelogText !== 'string' || typeof version !== 'string') {
+    return null;
+  }
+  const normalized = version.trim().replace(/^v/, '');
+  if (!normalized || !isValidSemver(normalized, { allowPrerelease: true })) {
+    return null;
+  }
+  const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headingRe = new RegExp(`^##\\s+\\[?v?${escaped}\\]?(?:\\s|$|\\s*-)`);
+  const lines = changelogText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (headingRe.test(lines[i])) {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return null;
+  }
+
+  const collected = [];
+  for (let i = startIdx; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^##\s+/.test(line) || /^\[[^\]]+\]:\s+https?:\/\//.test(line)) {
+      break;
+    }
+    collected.push(line);
+  }
+
+  const markdown = collected.join('\n').trim();
+  if (!markdown) {
+    return null;
+  }
+  const plainText = sanitizePlainNotes(markdown, maxChars);
+  if (!plainText) {
+    return null;
+  }
+  return { markdown, plainText };
 }
 
 /**
@@ -323,6 +420,7 @@ function validateLatestJson({
   repo,
   requiredPlatforms = REQUIRED_STABLE_PLATFORMS,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+  allowPrerelease = false,
 }) {
   if (typeof manifestText !== 'string') {
     throw new Error('manifestText must be a string');
@@ -351,8 +449,12 @@ function validateLatestJson({
   }
 
   const normalizedExpected = String(expectedVersion).replace(/^v/, '');
-  if (!isStrictSemver(normalizedExpected)) {
-    throw new Error(`Expected stable version '${expectedVersion}' is not strict X.Y.Z`);
+  if (!isValidSemver(normalizedExpected, { allowPrerelease })) {
+    throw new Error(
+      allowPrerelease
+        ? `Expected version '${expectedVersion}' is not valid SemVer 2.0.0`
+        : `Expected stable version '${expectedVersion}' is not strict X.Y.Z`
+    );
   }
   if (manifest.version !== normalizedExpected) {
     throw new Error(
@@ -529,19 +631,39 @@ function cli(argv) {
     return;
   }
   if (cmd === 'validate-manifest') {
-    const [manifestPath, expectedVersion, owner, repo] = rest;
+    const allowPrerelease = rest.includes('--allow-prerelease');
+    const positional = rest.filter((arg) => arg !== '--allow-prerelease');
+    const [manifestPath, expectedVersion, owner, repo] = positional;
     if (!manifestPath || !expectedVersion || !owner || !repo) {
       throw new Error(
-        'Usage: verify_release_manifest.js validate-manifest <latest.json> <version> <owner> <repo>'
+        'Usage: verify_release_manifest.js validate-manifest <latest.json> <version> <owner> <repo> [--allow-prerelease]'
       );
     }
     const manifestText = fs.readFileSync(manifestPath, 'utf8');
-    const res = validateLatestJson({ manifestText, expectedVersion, owner, repo });
+    const res = validateLatestJson({
+      manifestText,
+      expectedVersion,
+      owner,
+      repo,
+      allowPrerelease,
+    });
     console.log(JSON.stringify({ ok: true, ...res }));
     return;
   }
+  if (cmd === 'extract-notes') {
+    const [changelogPath, version] = rest;
+    if (!changelogPath || !version) {
+      throw new Error(
+        'Usage: verify_release_manifest.js extract-notes <CHANGELOG.md> <version>'
+      );
+    }
+    const text = fs.readFileSync(changelogPath, 'utf8');
+    const extracted = extractChangelogNotes(text, version);
+    console.log(JSON.stringify({ ok: Boolean(extracted), ...(extracted || {}) }));
+    return;
+  }
   throw new Error(
-    `Unknown command '${cmd || ''}'. Expected: check-config | verify-artifact | validate-manifest`
+    `Unknown command '${cmd || ''}'. Expected: check-config | verify-artifact | validate-manifest | extract-notes`
   );
 }
 
@@ -556,13 +678,17 @@ if (require.main === module) {
 
 module.exports = {
   DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_NOTES_CHARS,
   REQUIRED_STABLE_PLATFORMS,
   decodeMinisignPublicKey,
   decodeMinisignSignature,
   extractSignedVersion,
   verifyMinisignArtifact,
   isStrictSemver,
+  isValidSemver,
   isValidReleaseTag,
+  sanitizePlainNotes,
+  extractChangelogNotes,
   selectSignedAssets,
   validateLatestJson,
   readUpdaterConfig,

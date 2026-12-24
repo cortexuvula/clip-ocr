@@ -16,6 +16,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  TAURI_CLI_VERSION: '2.13.1'
+
 jobs:
   test-build:
     name: Test Build (${{ matrix.os }})
@@ -55,14 +58,17 @@ jobs:
             libtesseract-dev \
             libleptonica-dev \
             tesseract-ocr \
-            tesseract-ocr-eng
+            tesseract-ocr-eng \
+            xvfb
 
-      - name: Frontend & release verifier JS checks
+      - name: Frontend, release verifier & smoke script checks
         if: matrix.os == 'ubuntu-24.04'
         run: |
           node --check ui/app.js
           node --check scripts/verify_release_manifest.js
           node --test scripts/verify_release_manifest.test.js
+          node scripts/verify_release_manifest.js check-config src-tauri/tauri.conf.json
+          python3 -m py_compile scripts/smoke_resident.py
 
       - name: Rust formatting check
         if: matrix.os == 'ubuntu-24.04'
@@ -93,6 +99,11 @@ jobs:
           path: target/tessdata-mutations/
           if-no-files-found: error
 
+      - name: Install pinned Tauri CLI
+        run: |
+          npm install -g "@tauri-apps/cli@${TAURI_CLI_VERSION}"
+          tauri --version
+
       # Debug CI never needs signing/notarization — that is release-only.
       # This smoke build exercises the bundler on each platform (app/dmg/msi/
       # AppImage) without any Apple credentials.
@@ -101,7 +112,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          tauriScript: tauri
           args: --debug
+
+      - name: Smoke test built resident (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        run: xvfb-run -a python3 scripts/smoke_resident.py --debug-build target/debug/clipocr
+
+      - name: Smoke test built resident (macOS)
+        if: matrix.os == 'macos-latest'
+        run: python3 scripts/smoke_resident.py --debug-build target/debug/bundle/macos/ClipOCR.app
+
+      - name: Smoke test built resident (Windows)
+        if: matrix.os == 'windows-latest'
+        run: python scripts/smoke_resident.py --debug-build target/debug/clipocr.exe
 
       # Upload the built binary so cross-platform smoke tests can pull it
       # without a local toolchain (e.g. room-6 has no Rust).

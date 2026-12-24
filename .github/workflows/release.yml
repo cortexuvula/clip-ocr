@@ -21,6 +21,9 @@ concurrency:
   group: release-${{ github.event.inputs.version || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  TAURI_CLI_VERSION: '2.13.1'
+
 jobs:
   create-release:
     name: Create GitHub Release
@@ -49,12 +52,13 @@ jobs:
             VERSION="${GITHUB_REF#refs/tags/}"
           fi
           # Reject malformed versions before anything is created — a bad tag
-          # must not ship to users. Matches update.rs::parse_version (no leading
-          # zeros on numeric components; dot-separated non-empty prerelease IDs).
+          # must not ship to users. Matches SemVer 2.0.0 & update.rs::parse_version
+          # (no leading zeros on numeric core or prerelease components; dot-separated
+          # non-empty prerelease IDs; no +build metadata).
           # Full-string bash regex rejects multiline inputs that grep -E matches
           # line-by-line (preventing GITHUB_OUTPUT injection/corruption).
-          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "::error::Invalid version '$VERSION' (expected vX.Y.Z or vX.Y.Z-prerelease, e.g. v0.6.0)"
+          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
+            echo "::error::Invalid version '$VERSION' (expected vX.Y.Z or vX.Y.Z-prerelease, e.g. v0.9.0 or v0.9.0-rc.1)"
             exit 1
           fi
           if [[ "$VERSION" == *-* ]]; then
@@ -232,6 +236,40 @@ jobs:
               });
               console.log(`Deleted superseded draft ${draft.id} for ${tag}`);
             }
+            const fs = require('fs');
+            const path = require('path');
+            const verifier = require(path.resolve('scripts/verify_release_manifest.js'));
+
+            // Extract release notes for this tag from CHANGELOG.md, falling
+            // back to GitHub's generateReleaseNotes API if the section is absent.
+            let releaseBody = '';
+            const changelogPath = path.resolve('CHANGELOG.md');
+            if (fs.existsSync(changelogPath)) {
+              const extracted = verifier.extractChangelogNotes(
+                fs.readFileSync(changelogPath, 'utf8'),
+                tag
+              );
+              if (extracted && extracted.markdown) {
+                releaseBody = extracted.markdown;
+                console.log(`Loaded release notes for ${tag} from CHANGELOG.md (${releaseBody.length} chars)`);
+              }
+            }
+            if (!releaseBody) {
+              try {
+                const generated = await github.rest.repos.generateReleaseNotes({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  tag_name: tag,
+                  target_commitish: context.sha
+                });
+                releaseBody = (generated.data.body || '').trim();
+                console.log(`Generated release notes for ${tag} via GitHub API (${releaseBody.length} chars)`);
+              } catch (err) {
+                console.log(`Could not generate GitHub release notes for ${tag}: ${err.message}`);
+                releaseBody = `ClipOCR ${tag}`;
+              }
+            }
+
             // target_commitish is unused when the tag already exists (tag
             // pushes), so this only pins NEW (workflow_dispatch) tags —
             // to the commit this run checked out and built.
@@ -242,6 +280,7 @@ jobs:
               tag_name: tag,
               target_commitish: context.sha,
               name: `ClipOCR ${tag}`,
+              body: releaseBody,
               draft: true,
               prerelease: isPrerelease
             });
@@ -282,11 +321,12 @@ jobs:
             tesseract-ocr \
             tesseract-ocr-eng
 
-      - name: Frontend & release verifier JS checks
+      - name: Frontend, release verifier & smoke script checks
         run: |
           node --check ui/app.js
           node --check scripts/verify_release_manifest.js
           node --test scripts/verify_release_manifest.test.js
+          python3 -m py_compile scripts/smoke_resident.py
 
       - name: Rust formatting check
         run: cargo fmt --all -- --check
@@ -321,7 +361,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: Windows
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             label: Linux
 
@@ -339,8 +379,10 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
+      # Build Linux release bundles on Ubuntu 22.04 (glibc 2.35) so the shipped
+      # AppImage runs on Ubuntu 22.04 LTS, Debian 12, Mint 21, and RHEL/Rocky 9.
       - name: Install Linux dependencies
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -353,15 +395,21 @@ jobs:
             libtesseract-dev \
             libleptonica-dev \
             tesseract-ocr \
-            tesseract-ocr-eng
+            tesseract-ocr-eng \
+            xvfb
+
+      - name: Install pinned Tauri CLI
+        run: |
+          npm install -g "@tauri-apps/cli@${TAURI_CLI_VERSION}"
+          tauri --version
 
       - name: Rust clippy
-        if: matrix.os != 'ubuntu-24.04'
+        if: matrix.os != 'ubuntu-22.04'
         run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 
       - name: Rust tests
-        if: matrix.os != 'ubuntu-24.04'
+        if: matrix.os != 'ubuntu-22.04'
         run: cargo test --locked
         working-directory: src-tauri
 
@@ -425,6 +473,7 @@ jobs:
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: false
+          tauriScript: tauri
           args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
 
       - name: Verify macOS code signing and notarization
@@ -445,12 +494,71 @@ jobs:
             echo "::error::Expected macOS DMG not found under target/universal-apple-darwin/release/bundle/dmg/"
             exit 1
           fi
-          echo "Verified macOS app signing/notarization and found ${#DMGS[@]} DMG(s): ${DMGS[*]}"
+          for dmg in "${DMGS[@]}"; do
+            codesign --verify --verbose=2 "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+          echo "Verified macOS app & DMG signing/notarization (${#DMGS[@]} DMG(s)): ${DMGS[*]}"
+
+      - name: Smoke test release bundle (macOS)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: python3 scripts/smoke_resident.py target/universal-apple-darwin/release/bundle/macos/ClipOCR.app
 
       - name: Clean up Apple notarization key
         if: always() && matrix.os == 'macos-latest'
         shell: bash
         run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+
+      # Optional Windows Authenticode signing: enabled automatically when
+      # WINDOWS_CERTIFICATE_BASE64 is configured in repo secrets, skipped
+      # cleanly when unset so releases never break without a Windows cert.
+      - name: Prepare Windows Authenticode signing (optional)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+            Write-Host "Windows Authenticode signing secrets not configured; proceeding without Authenticode signing."
+            "WINDOWS_SIGNING_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "TAURI_WIN_CONFIG=src-tauri/tauri.release.conf.json" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Error "WINDOWS_CERTIFICATE_BASE64 is set but WINDOWS_CERTIFICATE_PASSWORD is empty."
+            exit 1
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            Write-Error "signtool.exe not found under Windows Kits 10."
+            exit 1
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "clipocr-authenticode.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64.Trim()))
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_TIMESTAMP_URL.Trim() }
+          $signScript = Join-Path $env:RUNNER_TEMP "sign-windows.cmd"
+          @(
+            "@echo off",
+            "`"$signtool`" sign /fd sha256 /f `"$pfxPath`" /p `"%WINDOWS_CERTIFICATE_PASSWORD%`" /tr `"$tsUrl`" /td sha256 %1"
+          ) | Set-Content -Path $signScript -Encoding ascii
+          $winConfPath = Join-Path $env:RUNNER_TEMP "tauri.release.win.conf.json"
+          $winConf = @{
+            bundle = @{
+              createUpdaterArtifacts = $true
+              windows = @{
+                signCommand = "cmd /C `"$signScript`" %1"
+              }
+            }
+          } | ConvertTo-Json -Depth 5
+          Set-Content -Path $winConfPath -Value $winConf -Encoding utf8
+          "WINDOWS_SIGNING_ENABLED=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WINDOWS_SIGNTOOL=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAURI_WIN_CONFIG=$winConfPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # Windows x64
       - name: Build and upload (Windows)
@@ -460,14 +568,51 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: false
-          args: --target x86_64-pc-windows-msvc --config src-tauri/tauri.release.conf.json
+          tauriScript: tauri
+          args: --target x86_64-pc-windows-msvc --config ${{ env.TAURI_WIN_CONFIG }}
 
-      # Linux x64
+      - name: Verify Windows Authenticode signatures (when enabled)
+        if: matrix.os == 'windows-latest' && env.WINDOWS_SIGNING_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $targets = @(
+            "target\x86_64-pc-windows-msvc\release\clipocr.exe"
+          )
+          $targets += (Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue).FullName
+          $targets += (Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue).FullName
+          if ($targets.Count -lt 3) {
+            Write-Error "Expected clipocr.exe, NSIS setup, and MSI installer to verify, found $($targets.Count)"
+            exit 1
+          }
+          foreach ($file in $targets) {
+            & $env:WINDOWS_SIGNTOOL verify /pa /v $file
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Authenticode verification failed for $file"
+              exit 1
+            }
+          }
+
+      - name: Smoke test release binary (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: python scripts/smoke_resident.py target/x86_64-pc-windows-msvc/release/clipocr.exe
+
+      - name: Clean up Windows Authenticode certificate
+        if: always() && matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            (Join-Path $env:RUNNER_TEMP "clipocr-authenticode.pfx"), `
+            (Join-Path $env:RUNNER_TEMP "sign-windows.cmd"), `
+            (Join-Path $env:RUNNER_TEMP "tauri.release.win.conf.json")
+
+      # Linux x64 (built on Ubuntu 22.04 for glibc 2.35 compatibility)
       - name: Build and upload (Linux)
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-22.04'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -476,7 +621,13 @@ jobs:
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: false
+          tauriScript: tauri
           args: --target x86_64-unknown-linux-gnu --config src-tauri/tauri.release.conf.json
+
+      - name: Smoke test release binary (Linux)
+        if: matrix.os == 'ubuntu-22.04'
+        shell: bash
+        run: xvfb-run -a python3 scripts/smoke_resident.py target/x86_64-unknown-linux-gnu/release/clipocr
 
   publish-release:
     name: Publish Release
@@ -485,6 +636,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -493,8 +646,9 @@ jobs:
       # Cryptographically verify all signed updater artifacts against the
       # embedded Ed25519 minisign pubkey in src-tauri/tauri.conf.json (for BOTH
       # stable and prerelease builds), then generate, validate, and upload the
-      # unified latest.json manifest for stable releases only.
-      - name: Verify updater signatures and upload unified latest.json
+      # unified latest.json (stable) or beta.json (prerelease) manifest with
+      # real release notes.
+      - name: Verify updater signatures and upload manifest (latest.json / beta.json)
         env:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
@@ -502,6 +656,7 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
+            const fs = require('fs');
             const path = require('path');
             const verifier = require(path.resolve('scripts/verify_release_manifest.js'));
 
@@ -564,9 +719,29 @@ jobs:
             const winMsiSig = await verifyAndReadSig('Windows x64 MSI', winMsi);
             const linuxSig = await verifyAndReadSig('Linux x64 AppImage', linux);
 
-            if (isPrerelease) {
-              console.log(`Prerelease ${tag}: all updater signatures verified; skipping latest.json upload.`);
-              return;
+            // Populate plain-text manifest notes (<= 1000 chars) from CHANGELOG.md,
+            // falling back to the draft GitHub release body, and finally a short default.
+            let plainNotes = null;
+            const changelogPath = path.resolve('CHANGELOG.md');
+            if (fs.existsSync(changelogPath)) {
+              const extracted = verifier.extractChangelogNotes(
+                fs.readFileSync(changelogPath, 'utf8'),
+                version
+              );
+              if (extracted && extracted.plainText) {
+                plainNotes = extracted.plainText;
+              }
+            }
+            if (!plainNotes) {
+              const { data: draftRel } = await github.rest.repos.getRelease({
+                owner,
+                repo,
+                release_id: releaseId
+              });
+              plainNotes = verifier.sanitizePlainNotes(draftRel.body || '');
+            }
+            if (!plainNotes) {
+              plainNotes = `ClipOCR ${tag} — see release notes on GitHub.`;
             }
 
             // Use the canonical published tag URL rather than draft browser_download_url
@@ -603,25 +778,27 @@ jobs:
 
             const manifest = {
               version,
-              notes: `ClipOCR ${tag} — see release notes on GitHub.`,
+              notes: plainNotes,
               notes_url: `https://github.com/${owner}/${repo}/releases/tag/${tag}`,
               pub_date: new Date().toISOString(),
               platforms
             };
 
+            const manifestName = isPrerelease ? 'beta.json' : 'latest.json';
             const manifestText = JSON.stringify(manifest, null, 2) + '\n';
             const checked = verifier.validateLatestJson({
               manifestText,
               expectedVersion: version,
               owner,
-              repo
+              repo,
+              allowPrerelease: isPrerelease
             });
             console.log(
-              `Validated latest.json (${checked.byteLen} bytes, ${checked.platformCount} platforms)`
+              `Validated ${manifestName} (${checked.byteLen} bytes, ${checked.platformCount} platforms, notes=${plainNotes.length} chars)`
             );
 
-            // Remove any prior latest.json before uploading (e.g. rerun).
-            for (const existing of allAssets.filter((a) => a.name === 'latest.json')) {
+            // Remove any prior manifest asset on this draft before uploading (e.g. rerun).
+            for (const existing of allAssets.filter((a) => a.name === manifestName)) {
               await github.rest.repos.deleteReleaseAsset({
                 owner,
                 repo,
@@ -633,10 +810,50 @@ jobs:
               owner,
               repo,
               release_id: releaseId,
-              name: 'latest.json',
+              name: manifestName,
               data: manifestText,
               headers: { 'content-type': 'application/json' }
             });
+
+            // GitHub's `/releases/latest/download/...` resolves only to the latest
+            // non-prerelease release. Mirror `beta.json` onto the current latest
+            // stable release so Beta-channel clients polling
+            // `/releases/latest/download/beta.json` discover this prerelease.
+            if (isPrerelease) {
+              const latestStable = await github.rest.repos
+                .getLatestRelease({ owner, repo })
+                .then((r) => r.data)
+                .catch((e) => {
+                  if (e.status === 404) return null;
+                  throw e;
+                });
+              if (latestStable) {
+                const stableAssets = await github.paginate(
+                  github.rest.repos.listReleaseAssets,
+                  { owner, repo, release_id: latestStable.id, per_page: 100 }
+                );
+                for (const existing of stableAssets.filter((a) => a.name === 'beta.json')) {
+                  await github.rest.repos.deleteReleaseAsset({
+                    owner,
+                    repo,
+                    asset_id: existing.id
+                  });
+                }
+                await github.rest.repos.uploadReleaseAsset({
+                  owner,
+                  repo,
+                  release_id: latestStable.id,
+                  name: 'beta.json',
+                  data: manifestText,
+                  headers: { 'content-type': 'application/json' }
+                });
+                console.log(
+                  `Mirrored beta.json onto latest stable release ${latestStable.tag_name} (id ${latestStable.id})`
+                );
+              } else {
+                console.log('No prior stable release found; beta.json attached to prerelease only.');
+              }
+            }
 
       - name: Generate and upload SHA256SUMS.txt
         env:
@@ -645,6 +862,8 @@ jobs:
         with:
           script: |
             const crypto = require('crypto');
+            const fs = require('fs');
+            const path = require('path');
             const releaseId = Number(process.env.RELEASE_ID);
             const allAssets = await github.paginate(
               github.rest.repos.listReleaseAssets,
@@ -685,6 +904,8 @@ jobs:
               lines.push(`${digest}  ${asset.name}`);
             }
             const manifest = lines.join('\n') + '\n';
+            // Persist locally for SLSA build provenance attestation steps below.
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'SHA256SUMS.txt'), manifest, 'utf8');
             await github.rest.repos.uploadReleaseAsset({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -693,6 +914,16 @@ jobs:
               data: manifest,
               headers: { 'content-type': 'text/plain; charset=utf-8' }
             });
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-checksums: ${{ runner.temp }}/SHA256SUMS.txt
+
+      - name: Attest build provenance for SHA256SUMS.txt
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: ${{ runner.temp }}/SHA256SUMS.txt
 
       - name: Publish release
         env:

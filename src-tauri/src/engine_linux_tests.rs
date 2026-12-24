@@ -344,9 +344,17 @@ fn normalize_maps_configured_tags_to_traineddata_codes() {
         ("uk", "ukr"),
         ("el", "ell"),
         ("cs", "ces"),
-        ("zh-Hans", "zh"),
+        ("zh-Hans", "chi_sim"),
+        ("zh-Hans-CN", "chi_sim"),
+        ("zh-CN", "chi_sim"),
+        ("zh-SG", "chi_sim"),
+        ("zh-Hant", "chi_tra"),
+        ("zh-Hant-TW", "chi_tra"),
+        ("zh-TW", "chi_tra"),
+        ("zh-HK", "chi_tra"),
         // Ambiguous-script codes are not guessed: sr (Cyrillic srp vs Latin
-        // srp_latn) and zh must be configured as the traineddata code.
+        // srp_latn) and bare zh must be configured as the traineddata code.
+        ("zh", "zh"),
         ("sr", "sr"),
         ("sr-Latn", "sr"),
         // traineddata codes keep their underscore instead of being truncated
@@ -468,6 +476,7 @@ fn custom_uppercase_and_hyphenated_traineddata_prefers_exact_match_before_normal
         language: "MyModel".into(),
         secondary_languages: vec!["en-custom".into()],
         min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+        ..RecognizeOptions::default()
     };
     let result = linux::recognize_in(
         &CapturedImage::from_png(synthetic_text_png()),
@@ -476,4 +485,38 @@ fn custom_uppercase_and_hyphenated_traineddata_prefers_exact_match_before_normal
     )
     .expect("multi-language Tesseract recognition must join installed secondary packs");
     assert_recognized_text(&result);
+}
+
+#[test]
+fn tesseract_honors_code_mode_and_table_mode_options() {
+    let data = require_english_data();
+    if run_isolated(
+        "tesseract_honors_code_mode_and_table_mode_options",
+        &data,
+        None,
+    ) {
+        return;
+    }
+    let engine = create(EngineId::Tesseract).unwrap();
+    let img = CapturedImage::from_png(synthetic_text_png());
+
+    let code_opts = RecognizeOptions {
+        language: "eng".into(),
+        code_mode: true,
+        ..RecognizeOptions::default()
+    };
+    let code_res = engine
+        .recognize(&img, &code_opts)
+        .expect("code_mode recognition must succeed");
+    assert_recognized_text(&code_res);
+
+    let table_opts = RecognizeOptions {
+        language: "eng".into(),
+        table_mode: true,
+        ..RecognizeOptions::default()
+    };
+    let table_res = engine
+        .recognize(&img, &table_opts)
+        .expect("table_mode recognition must succeed");
+    assert_recognized_text(&table_res);
 }

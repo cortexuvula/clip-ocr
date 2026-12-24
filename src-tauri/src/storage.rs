@@ -326,6 +326,14 @@ pub fn capture_dir(root: &Path) -> Result<PathBuf, Failure> {
     assure_private_dir(&dir)?;
     Ok(dir)
 }
+
+/// Revalidate and return the private application config directory path for
+/// diagnostics and Settings "Open config folder" without relaxing `0700`/DACL
+/// security checks.
+pub fn config_dir_path(root: &Path) -> Result<PathBuf, Failure> {
+    assure_private_dir(root)?;
+    Ok(root.to_path_buf())
+}
 pub struct RemoveOnDrop(pub PathBuf);
 impl RemoveOnDrop {
     pub fn remove(&self) -> Result<(), Failure> {
@@ -433,6 +441,19 @@ mod tests {
             Err(Failure::UnsafeStorage)
         );
     }
+
+    #[test]
+    fn config_dir_path_validates_private_dir_and_rejects_unsafe() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("private-cfg");
+        assert_eq!(config_dir_path(&p), Ok(p.clone()));
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(config_dir_path(&p), Err(Failure::UnsafeStorage));
+
+        let link = t.path().join("link-cfg");
+        symlink(t.path(), &link).unwrap();
+        assert_eq!(config_dir_path(&link), Err(Failure::UnsafeStorage));
+    }
 }
 
 #[cfg(test)]
@@ -475,5 +496,13 @@ mod portable_tests {
         let file = t.path().join("not-a-dir");
         fs::write(&file, b"x").unwrap();
         assert_eq!(assure_private_dir(&file), Err(Failure::UnsafeStorage));
+    }
+
+    #[test]
+    fn config_dir_path_returns_validated_private_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("cfg-dir");
+        assert_eq!(config_dir_path(&dir), Ok(dir.clone()));
+        assert!(dir.is_dir());
     }
 }

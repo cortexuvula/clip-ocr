@@ -136,27 +136,25 @@ pub fn resolve(env_prefix: Option<&Path>, lang: &str) -> Option<PathBuf> {
     resolve_in(&search_dirs(env_prefix), lang)
 }
 
-/// Languages installed in the first directory that has any, so the Settings
-/// list reflects what the engine can actually load rather than a union of
-/// half-populated trees.
+/// Languages installed across all valid candidate directories (deduplicated
+/// and sorted), so users with both system and user-local tessdata trees see
+/// every loadable language in Settings.
 pub fn languages_in(dirs: &[PathBuf]) -> Vec<String> {
+    let mut langs: Vec<String> = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut langs: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let base = name.strip_suffix(".traineddata")?.to_owned();
-                (base != NON_LANGUAGE && has_language(dir, &base)).then_some(base)
-            })
-            .collect();
-        if !langs.is_empty() {
-            langs.sort();
-            langs.dedup();
-            return langs;
-        }
+        langs.extend(entries.flatten().filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let base = name.strip_suffix(".traineddata")?.to_owned();
+            (base != NON_LANGUAGE && has_language(dir, &base)).then_some(base)
+        }));
+    }
+    if !langs.is_empty() {
+        langs.sort();
+        langs.dedup();
+        return langs;
     }
     Vec::new()
 }
@@ -164,6 +162,32 @@ pub fn languages_in(dirs: &[PathBuf]) -> Vec<String> {
 /// Languages available to the engine at runtime.
 pub fn languages(env_prefix: Option<&Path>) -> Vec<String> {
     languages_in(&search_dirs(env_prefix))
+}
+
+/// Candidate directories that contain at least one usable `.traineddata` model,
+/// in search-priority order.
+pub fn resolved_tessdata_dirs_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter(|dir| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.strip_suffix(".traineddata")
+                        .is_some_and(|base| base != NON_LANGUAGE && has_language(dir, base))
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Runtime `tessdata` directories containing usable language packs, exposed for
+/// Settings/CLI diagnostics.
+pub fn resolved_tessdata_dirs() -> Vec<PathBuf> {
+    let env_prefix = std::env::var_os("TESSDATA_PREFIX")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolved_tessdata_dirs_in(&search_dirs(env_prefix.as_deref()))
 }
 
 #[cfg(test)]
@@ -299,10 +323,27 @@ mod tests {
     fn languages_skip_orientation_data_and_report_the_first_populated_tree() {
         let t = tempfile::tempdir().unwrap();
         let first = dir_with(&t.path().join("first"), &["eng", "osd"]);
-        let second = dir_with(&t.path().join("second"), &["fra", "deu"]);
+        let second = dir_with(&t.path().join("second"), &["fra", "deu", "eng"]);
         let langs = languages_in(&[first, second]);
-        assert_eq!(langs, vec!["eng".to_owned()]);
+        assert_eq!(
+            langs,
+            vec!["deu".to_owned(), "eng".to_owned(), "fra".to_owned()]
+        );
         assert_eq!(languages_in(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn resolved_tessdata_dirs_in_filters_empty_and_osd_only_trees() {
+        let t = tempfile::tempdir().unwrap();
+        let empty = dir_with(&t.path().join("empty"), &[]);
+        let osd_only = dir_with(&t.path().join("osd_only"), &["osd"]);
+        let missing = t.path().join("does-not-exist");
+        let first = dir_with(&t.path().join("first"), &["eng"]);
+        let second = dir_with(&t.path().join("second"), &["fra", "osd"]);
+        assert_eq!(
+            resolved_tessdata_dirs_in(&[empty, osd_only, missing, first.clone(), second.clone(),]),
+            vec![first, second]
+        );
     }
 
     #[test]

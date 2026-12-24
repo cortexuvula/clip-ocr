@@ -39,6 +39,237 @@ pub fn languages() -> Result<Vec<String>, Failure> {
         Err(Failure::Unsupported)
     }
 }
+/// Bounding-box annotated text fragment in top-down coordinates (`y = 0` at top),
+/// used to reconstruct multi-column/table layouts across Apple Vision, WinRT,
+/// and Tesseract.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextBox {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub text: String,
+}
+
+/// Group bounding-boxed text fragments into visual rows and tab-separated
+/// columns. Scale-invariant (works for normalized 0..1 Vision boxes as well as
+/// pixel boxes from WinRT `OcrWord` and Tesseract TSV).
+pub(crate) fn reconstruct_table_rows(items: &[TextBox]) -> String {
+    let mut valid: Vec<&TextBox> = items
+        .iter()
+        .filter(|b| {
+            !b.text.trim().is_empty()
+                && b.x.is_finite()
+                && b.y.is_finite()
+                && b.w.is_finite()
+                && b.h.is_finite()
+                && b.w >= 0.0
+                && b.h > 0.0
+        })
+        .collect();
+    if valid.is_empty() {
+        return String::new();
+    }
+
+    // Estimate typical single-character width across all boxes (scale-invariant).
+    let mut char_widths: Vec<f64> = valid
+        .iter()
+        .filter_map(|b| {
+            let chars = b.text.trim().chars().count();
+            (chars > 0 && b.w > 0.0).then_some(b.w / chars as f64)
+        })
+        .collect();
+    char_widths.sort_by(|a, b| a.total_cmp(b));
+    let median_char_w = if char_widths.is_empty() {
+        None
+    } else {
+        Some(char_widths[char_widths.len() / 2])
+    };
+
+    // Sort top-to-bottom by vertical center, tie-breaking left-to-right.
+    valid.sort_by(|a, b| {
+        let ca = a.y + a.h * 0.5;
+        let cb = b.y + b.h * 0.5;
+        ca.total_cmp(&cb).then_with(|| a.x.total_cmp(&b.x))
+    });
+
+    // Cluster into visual rows using vertical center proximity / overlap.
+    struct Row<'a> {
+        items: Vec<&'a TextBox>,
+        center_sum: f64,
+        height_sum: f64,
+        min_y: f64,
+        max_y: f64,
+    }
+    let mut rows: Vec<Row<'_>> = Vec::new();
+    for item in valid {
+        let cy = item.y + item.h * 0.5;
+        let bottom = item.y + item.h;
+        let fits_last = rows.last().is_some_and(|row| {
+            let n = row.items.len() as f64;
+            let avg_cy = row.center_sum / n;
+            let avg_h = row.height_sum / n;
+            let center_close = (cy - avg_cy).abs() <= avg_h.max(item.h) * 0.55;
+            let overlap = bottom.min(row.max_y) - item.y.max(row.min_y);
+            let min_h = avg_h.min(item.h);
+            let vertical_overlap = min_h > 0.0 && overlap >= min_h * 0.4;
+            center_close || vertical_overlap
+        });
+        if fits_last {
+            let row = rows.last_mut().expect("checked is_some");
+            row.items.push(item);
+            row.center_sum += cy;
+            row.height_sum += item.h;
+            row.min_y = row.min_y.min(item.y);
+            row.max_y = row.max_y.max(bottom);
+        } else {
+            rows.push(Row {
+                items: vec![item],
+                center_sum: cy,
+                height_sum: item.h,
+                min_y: item.y,
+                max_y: bottom,
+            });
+        }
+    }
+
+    let mut output_lines = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.items.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let avg_h = row.height_sum / row.items.len() as f64;
+        let char_w = median_char_w.unwrap_or(avg_h * 0.5);
+        let tab_gap = (char_w * 2.0).max(avg_h * 0.75);
+
+        let mut line = String::new();
+        let mut prev_right: Option<f64> = None;
+        for item in row.items {
+            let text = item.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(right) = prev_right {
+                let gap = item.x - right;
+                if gap >= tab_gap {
+                    line.push('\t');
+                } else {
+                    line.push(' ');
+                }
+            }
+            line.push_str(text);
+            prev_right = Some(item.x + item.w);
+        }
+        if !line.is_empty() {
+            output_lines.push(line);
+        }
+    }
+    output_lines.join("\n")
+}
+
+/// Parse Tesseract's 12-column TSV output (`get_tsv_text`) into word-level
+/// [`TextBox`] entries (`level == 5`, columns 6..=9 and 11).
+#[cfg(any(target_os = "linux", test))]
+fn parse_tesseract_tsv(tsv: &str) -> Vec<TextBox> {
+    let mut boxes = Vec::new();
+    for line in tsv.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 || cols[0].trim() != "5" {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            cols[6].trim().parse::<f64>(),
+            cols[7].trim().parse::<f64>(),
+            cols[8].trim().parse::<f64>(),
+            cols[9].trim().parse::<f64>(),
+        ) else {
+            continue;
+        };
+        if w > 0.0 && h > 0.0 {
+            boxes.push(TextBox {
+                x,
+                y,
+                w,
+                h,
+                text: text.to_owned(),
+            });
+        }
+    }
+    boxes
+}
+
+/// Decode any QR codes in a grayscale image using pure-Rust `rqrr`, returning
+/// deduplicated non-empty payloads joined by newlines.
+fn decode_qr_from_gray(gray: image::GrayImage) -> Option<String> {
+    let mut prepared = rqrr::PreparedImage::prepare(gray);
+    let grids = prepared.detect_grids();
+    let mut payloads: Vec<String> = Vec::new();
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() && !payloads.iter().any(|p| p == trimmed) {
+                payloads.push(trimmed.to_owned());
+            }
+        }
+    }
+    (!payloads.is_empty()).then(|| payloads.join("\n"))
+}
+
+fn decode_qr_from_dynamic(img: &image::DynamicImage) -> Option<String> {
+    decode_qr_from_gray(img.to_luma8())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn decode_qr_from_captured(image: &CapturedImage) -> Option<String> {
+    let decoded = decode_captured_image(image).ok()?;
+    decode_qr_from_dynamic(&decoded)
+}
+
+/// Upscale tiny crops (`< 64px` tall or `< 120px` wide) 2× with CatmullRom
+/// before Apple Vision recognition, bounded by `MAX_DIMENSION` / `MAX_PIXELS`.
+/// Returns `Ok(Some(png_bytes))` when upscaled, or `Ok(None)` when the input
+/// is already large enough and can be passed directly without re-encoding.
+#[cfg(any(target_os = "macos", test))]
+fn preprocess_tiny_for_vision(image: &CapturedImage) -> Result<Option<Vec<u8>>, Failure> {
+    let (w, h) = match image {
+        CapturedImage::Rgba { width, height, .. } => (*width, *height),
+        CapturedImage::Png(bytes) => {
+            let mut reader = image::ImageReader::with_format(
+                std::io::Cursor::new(bytes),
+                image::ImageFormat::Png,
+            );
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(crate::core::MAX_DIMENSION);
+            limits.max_image_height = Some(crate::core::MAX_DIMENSION);
+            limits.max_alloc = Some(crate::core::MAX_PIXELS * 8);
+            reader.limits(limits);
+            reader.into_dimensions().map_err(|_| Failure::InvalidPng)?
+        }
+    };
+    if w == 0 || h == 0 || (h >= 64 && w >= 120) {
+        return Ok(None);
+    }
+    let sw = u64::from(w) * 2;
+    let sh = u64::from(h) * 2;
+    if sw > u64::from(crate::core::MAX_DIMENSION)
+        || sh > u64::from(crate::core::MAX_DIMENSION)
+        || sw * sh > crate::core::MAX_PIXELS
+    {
+        return Ok(None);
+    }
+    let decoded = decode_captured_image(image)?;
+    let resized = image::imageops::resize(
+        &decoded.to_rgba8(),
+        sw as u32,
+        sh as u32,
+        image::imageops::FilterType::CatmullRom,
+    );
+    let png = crate::geometry::rgba_to_png(resized.width(), resized.height(), resized.as_raw())?;
+    Ok(Some(png))
+}
+
 #[cfg(target_os = "macos")]
 pub struct MacVision;
 #[cfg(target_os = "macos")]
@@ -60,7 +291,8 @@ mod mac {
     use objc2::{rc::autoreleasepool, AnyThread, ClassType};
     use objc2_foundation::{NSArray, NSData, NSDictionary, NSProcessInfo, NSString};
     use objc2_vision::{
-        VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
+        VNDetectBarcodesRequest, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
+        VNRequestTextRecognitionLevel,
     };
     pub fn languages() -> Result<Vec<String>, Failure> {
         autoreleasepool(|_| {
@@ -80,7 +312,7 @@ mod mac {
         autoreleasepool(|_| {
             let request = VNRecognizeTextRequest::new();
             request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-            request.setUsesLanguageCorrection(true);
+            request.setUsesLanguageCorrection(!options.code_mode);
             let mut langs = vec![options.language.as_str()];
             for sec in &options.secondary_languages {
                 if !sec.is_empty() && !langs.contains(&sec.as_str()) {
@@ -90,20 +322,28 @@ mod mac {
             let ns_langs: Vec<_> = langs.into_iter().map(NSString::from_str).collect();
             request.setRecognitionLanguages(&NSArray::from_retained_slice(&ns_langs));
             // automaticallyDetectsLanguage requires macOS 13+; Info.plist
-            // targets macOS 12.0, so gate at runtime via NSProcessInfo.
+            // targets macOS 12.0, so gate at runtime via NSProcessInfo and
+            // honor the explicit `options.auto_detect_language` setting.
             let macos_13_or_newer = NSProcessInfo::processInfo()
                 .operatingSystemVersion()
                 .majorVersion
                 >= 13;
-            if macos_13_or_newer && options.secondary_languages.is_empty() {
-                request.setAutomaticallyDetectsLanguage(true);
+            if macos_13_or_newer {
+                request.setAutomaticallyDetectsLanguage(options.auto_detect_language);
             }
+            // SAFETY: freshly allocated thread-local Vision barcode request.
+            let barcode_request = unsafe { VNDetectBarcodesRequest::new() };
             let owned_png;
-            let png_bytes: &[u8] = match image {
-                CapturedImage::Png(bytes) => bytes.as_slice(),
-                CapturedImage::Rgba { .. } => {
-                    owned_png = image.to_png()?;
-                    &owned_png
+            let png_bytes: &[u8] = if let Some(upscaled) = preprocess_tiny_for_vision(image)? {
+                owned_png = upscaled;
+                &owned_png
+            } else {
+                match image {
+                    CapturedImage::Png(bytes) => bytes.as_slice(),
+                    CapturedImage::Rgba { .. } => {
+                        owned_png = image.to_png()?;
+                        &owned_png
+                    }
                 }
             };
             let data = NSData::with_bytes(png_bytes);
@@ -112,32 +352,85 @@ mod mac {
                 &data,
                 &NSDictionary::new(),
             );
-            // Synchronous: perform, THEN inspect results. Caller is spawn_blocking.
+            // Synchronous: perform both text and barcode requests in one pass,
+            // THEN inspect results. Caller is spawn_blocking.
             // Drop NSError without formatting it: it may contain image information.
             handler
-                .performRequests_error(&NSArray::<VNRequest>::from_slice(&[request.as_super()]))
+                .performRequests_error(&NSArray::<VNRequest>::from_slice(&[
+                    request.as_super(),
+                    barcode_request.as_super(),
+                ]))
                 .map_err(|_| Failure::Engine)?;
             let observations = request.results().ok_or(Failure::Engine)?;
             let mut lines = Vec::new();
+            let mut boxes = Vec::new();
             let mut confidences = Vec::new();
             for observation in observations.iter() {
                 if let Some(candidate) = observation.topCandidates(1).firstObject() {
-                    lines.push(candidate.string().to_string());
+                    let s = candidate.string().to_string();
+                    if options.table_mode {
+                        // SAFETY: Vision observation is valid on this thread.
+                        // Vision boundingBox uses bottom-left normalized origin;
+                        // invert Y to top-down for `reconstruct_table_rows`.
+                        let bb = unsafe { observation.boundingBox() };
+                        boxes.push(TextBox {
+                            x: bb.origin.x,
+                            y: 1.0 - (bb.origin.y + bb.size.height),
+                            w: bb.size.width,
+                            h: bb.size.height,
+                            text: s.clone(),
+                        });
+                    }
+                    lines.push(s);
                     confidences.push(f64::from(candidate.confidence()));
                 }
             }
-            let confidence = (!confidences.is_empty())
-                .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64);
+            let text = if options.table_mode && !boxes.is_empty() {
+                reconstruct_table_rows(&boxes)
+            } else {
+                lines.join("\n")
+            };
+            if !text.trim().is_empty() {
+                let confidence = (!confidences.is_empty())
+                    .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64);
+                return Ok(OcrResult { text, confidence });
+            }
+            // No text recognized: surface any detected barcode / QR payload.
+            // SAFETY: barcode_request completed synchronously above.
+            if let Some(barcodes) = unsafe { barcode_request.results() } {
+                let mut payloads: Vec<String> = Vec::new();
+                for barcode in barcodes.iter() {
+                    // SAFETY: barcode observation belongs to this thread's request.
+                    if let Some(payload) = unsafe { barcode.payloadStringValue() } {
+                        let s = payload.to_string();
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !payloads.iter().any(|p| p == trimmed) {
+                            payloads.push(trimmed.to_owned());
+                        }
+                    }
+                }
+                if !payloads.is_empty() {
+                    return Ok(OcrResult {
+                        text: payloads.join("\n"),
+                        confidence: None,
+                    });
+                }
+            }
+            if let Some(qr) = decode_qr_from_captured(image) {
+                return Ok(OcrResult {
+                    text: qr,
+                    confidence: None,
+                });
+            }
             Ok(OcrResult {
-                text: lines.join("\n"),
-                confidence,
+                text: String::new(),
+                confidence: None,
             })
         })
     }
 }
 /// Decode a `CapturedImage` once (zero PNG decoding for `Rgba`) for engines
 /// that consume raw pixel frames.
-#[cfg(any(target_os = "linux", test))]
 fn decode_captured_image(image: &CapturedImage) -> Result<image::DynamicImage, Failure> {
     match image {
         CapturedImage::Png(bytes) => {
@@ -163,7 +456,7 @@ fn decode_captured_image(image: &CapturedImage) -> Result<image::DynamicImage, F
 }
 
 /// Mean luminance of the 1-pixel perimeter of a grayscale image.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn border_mean_luma(gray: &image::GrayImage) -> u8 {
     let (w, h) = gray.dimensions();
     if w == 0 || h == 0 {
@@ -288,12 +581,18 @@ fn normalize_linux_tag(code: &str) -> String {
     if trimmed.is_empty() {
         return "eng".to_owned();
     }
-    let primary = trimmed
-        .split('-')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    let mut parts = trimmed.split('-');
+    let primary = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    if primary == "zh" {
+        for subtag in parts {
+            match subtag.trim().to_ascii_lowercase().as_str() {
+                "hans" | "cn" | "sg" => return "chi_sim".to_owned(),
+                "hant" | "tw" | "hk" | "mo" => return "chi_tra".to_owned(),
+                _ => {}
+            }
+        }
+        return "zh".to_owned();
+    }
     let mapped = match primary.as_str() {
         "en" | "us" => "eng",
         "af" => "afr",
@@ -559,7 +858,39 @@ mod linux {
             .map_err(|_| Failure::Engine)?
             .set_variable("user_defined_dpi", "300")
             .map_err(|_| Failure::Engine)?;
-        let text = tess.get_text().map_err(|_| Failure::Engine)?;
+        if options.code_mode {
+            tess = tess
+                .set_variable("load_system_dawg", "0")
+                .map_err(|_| Failure::Engine)?
+                .set_variable("load_freq_dawg", "0")
+                .map_err(|_| Failure::Engine)?;
+        }
+        if options.table_mode {
+            tess = tess
+                .set_variable("preserve_interword_spaces", "1")
+                .map_err(|_| Failure::Engine)?;
+        }
+        let mut text = if options.table_mode {
+            tess = tess.recognize().map_err(|_| Failure::Engine)?;
+            match tess.get_tsv_text(0) {
+                Ok(tsv) => {
+                    let boxes = parse_tesseract_tsv(&tsv);
+                    if boxes.is_empty() {
+                        tess.get_text().map_err(|_| Failure::Engine)?
+                    } else {
+                        reconstruct_table_rows(&boxes)
+                    }
+                }
+                Err(_) => tess.get_text().map_err(|_| Failure::Engine)?,
+            }
+        } else {
+            tess.get_text().map_err(|_| Failure::Engine)?
+        };
+        if text.trim().is_empty() {
+            if let Some(qr) = decode_qr_from_dynamic(&decoded) {
+                text = qr;
+            }
+        }
         Ok(OcrResult {
             text,
             confidence: None,
@@ -682,9 +1013,131 @@ fn resolve_winrt_engine<E>(
     engine.ok_or(Failure::Engine)
 }
 
+/// Mean opaque RGBA color along the 1-pixel perimeter of an RGBA image,
+/// used to pad tiny crops without sampling a stray corner glyph/border pixel.
+#[cfg(any(target_os = "windows", test))]
+fn border_mean_rgba(img: &image::RgbaImage) -> image::Rgba<u8> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return image::Rgba([255, 255, 255, 255]);
+    }
+    let mut r_sum: u64 = 0;
+    let mut g_sum: u64 = 0;
+    let mut b_sum: u64 = 0;
+    let mut count: u64 = 0;
+    let mut add = |p: &image::Rgba<u8>| {
+        r_sum += u64::from(p.0[0]);
+        g_sum += u64::from(p.0[1]);
+        b_sum += u64::from(p.0[2]);
+        count += 1;
+    };
+    for x in 0..w {
+        add(img.get_pixel(x, 0));
+        if h > 1 {
+            add(img.get_pixel(x, h - 1));
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        add(img.get_pixel(0, y));
+        if w > 1 {
+            add(img.get_pixel(w - 1, y));
+        }
+    }
+    let (Some(r), Some(g), Some(b)) = (
+        r_sum.checked_div(count),
+        g_sum.checked_div(count),
+        b_sum.checked_div(count),
+    ) else {
+        return image::Rgba([255, 255, 255, 255]);
+    };
+    image::Rgba([r as u8, g as u8, b as u8, 255])
+}
+
+/// Invert dark-mode UI crops (dark perimeter + dark mean luminance + visible
+/// foreground stroke contrast) and gently stretch muted low-contrast crops so
+/// WinRT OCR sees crisp dark ink on a light background. Uniform/blank crops
+/// are left untouched.
+#[cfg(any(target_os = "windows", test))]
+fn preprocess_winrt_contrast(img: &mut image::RgbaImage) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let gray = image::DynamicImage::ImageRgba8(img.clone()).to_luma8();
+    let border_luma = border_mean_luma(&gray);
+    let mut sum: u64 = 0;
+    let mut min_luma = 255u8;
+    let mut max_luma = 0u8;
+    for &v in gray.as_raw() {
+        sum += u64::from(v);
+        if v < min_luma {
+            min_luma = v;
+        }
+        if v > max_luma {
+            max_luma = v;
+        }
+    }
+    let span = max_luma.saturating_sub(min_luma);
+    if span < 24 {
+        // Uniform / blank surface: leave untouched.
+        return;
+    }
+    let mean_luma = (sum / (u64::from(w) * u64::from(h))) as u8;
+    let invert = border_luma < 128 && mean_luma < 128;
+    let stretch = span < 140;
+    if !invert && !stretch {
+        return;
+    }
+    for px in img.pixels_mut() {
+        for channel in px.0.iter_mut().take(3) {
+            let mut v = if invert { 255 - *channel } else { *channel };
+            if stretch {
+                let lo = if invert { 255 - max_luma } else { min_luma };
+                let shifted = v.saturating_sub(lo);
+                v = ((u16::from(shifted) * 255) / u16::from(span)).min(255) as u8;
+            }
+            *channel = v;
+        }
+    }
+}
+
+/// Run WinRT recognition across the primary language and, if the primary
+/// yields empty text, try each unique non-empty secondary language in order.
+#[cfg(any(target_os = "windows", test))]
+fn recognize_winrt_with_fallback(
+    primary: &str,
+    secondaries: &[String],
+    mut run_primary: impl FnMut() -> Result<String, Failure>,
+    mut run_secondary: impl FnMut(&str) -> Option<String>,
+) -> Result<String, Failure> {
+    let first = run_primary()?;
+    if !first.trim().is_empty() || secondaries.is_empty() {
+        return Ok(first);
+    }
+    let primary_trimmed = primary.trim();
+    let mut tried: Vec<&str> = Vec::with_capacity(secondaries.len() + 1);
+    if !primary_trimmed.is_empty() {
+        tried.push(primary_trimmed);
+    }
+    for raw in secondaries {
+        let tag = raw.trim();
+        if tag.is_empty() || tried.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            continue;
+        }
+        tried.push(tag);
+        if let Some(text) = run_secondary(tag) {
+            if !text.trim().is_empty() {
+                return Ok(text);
+            }
+        }
+    }
+    Ok(first)
+}
+
 /// Prepare a raw RGBA8 region directly for WinRT `SoftwareBitmap` without any
-/// PNG encode/decode: scale down above `max_dim`, upscale+pad tiny crops
-/// (< 64 px tall), and convert RGBA8 -> BGRA8 premultiplied.
+/// PNG encode/decode: apply dark-mode/low-contrast normalization, scale down
+/// above `max_dim`, upscale+perimeter-pad tiny crops (< 64 px tall), and
+/// convert RGBA8 -> BGRA8 premultiplied.
 #[cfg(any(target_os = "windows", test))]
 fn prepare_winrt_rgba(
     width: u32,
@@ -699,10 +1152,11 @@ fn prepare_winrt_rgba(
     if width == 0 || height == 0 || u64::try_from(rgba.len()).ok() != Some(expected) {
         return Err(Failure::InvalidPng);
     }
+    let mut img =
+        image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or(Failure::InvalidPng)?;
+    preprocess_winrt_contrast(&mut img);
     let tiny = height < 64;
     if let Some((sw, sh)) = fit_winrt_dimensions(width, height, max_dim) {
-        let img =
-            image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or(Failure::InvalidPng)?;
         let downscaling = sw < width || sh < height;
         let filter = winrt_resize_filter(width, height, sw, sh);
         let resized = image::imageops::resize(&img, sw, sh, filter);
@@ -714,7 +1168,7 @@ fn prepare_winrt_rgba(
                 && ph <= u64::from(max_dim)
                 && pw * ph <= crate::core::MAX_PIXELS
             {
-                let fill = *resized.get_pixel(0, 0);
+                let fill = border_mean_rgba(&resized);
                 let mut padded = image::RgbaImage::from_pixel(pw as u32, ph as u32, fill);
                 image::imageops::overlay(&mut padded, &resized, i64::from(PAD), i64::from(PAD));
                 let bgra = rgba_to_bgra_premultiplied(padded.as_raw());
@@ -724,7 +1178,7 @@ fn prepare_winrt_rgba(
         let bgra = rgba_to_bgra_premultiplied(resized.as_raw());
         Ok((resized.width(), resized.height(), bgra))
     } else {
-        Ok((width, height, rgba_to_bgra_premultiplied(rgba)))
+        Ok((width, height, rgba_to_bgra_premultiplied(img.as_raw())))
     }
 }
 
@@ -751,12 +1205,9 @@ mod winrt {
     use super::*;
     use windows::{
         Globalization::Language,
-        Graphics::Imaging::{
-            BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
-            BitmapTransform, ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
-        },
+        Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
         Media::Ocr::OcrEngine,
-        Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
+        Storage::Streams::DataWriter,
     };
 
     pub fn languages() -> Result<Vec<String>, Failure> {
@@ -769,87 +1220,84 @@ mod winrt {
         Ok(out)
     }
 
-    /// Build a WinRT `SoftwareBitmap` directly from raw RGBA8 pixels (zero PNG
-    /// encode/decode) or from a PNG byte slice via `BitmapDecoder`, enforcing
-    /// `OcrEngine::MaxImageDimension` and upscaling tiny crops.
+    /// Build a WinRT `SoftwareBitmap` from raw RGBA8 pixels (zero PNG
+    /// encode/decode) or from PNG bytes via bounded decode, applying dark-mode
+    /// contrast normalization, `OcrEngine::MaxImageDimension` bounds, and
+    /// tiny-crop upscaling + perimeter-mean padding uniformly.
     fn software_bitmap(image: &CapturedImage) -> Result<SoftwareBitmap, Failure> {
         let max_dim = OcrEngine::MaxImageDimension().map_err(|_| Failure::Engine)?;
-        match image {
+        let (out_w, out_h, bgra) = match image {
             CapturedImage::Rgba {
                 width,
                 height,
                 pixels,
-            } => {
-                let (out_w, out_h, bgra) = prepare_winrt_rgba(*width, *height, pixels, max_dim)?;
-                let w = i32::try_from(out_w).map_err(|_| Failure::Engine)?;
-                let h = i32::try_from(out_h).map_err(|_| Failure::Engine)?;
-                let writer = DataWriter::new().map_err(|_| Failure::Engine)?;
-                writer.WriteBytes(&bgra).map_err(|_| Failure::Engine)?;
-                let buffer = writer.DetachBuffer().map_err(|_| Failure::Engine)?;
-                SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-                    &buffer,
-                    BitmapPixelFormat::Bgra8,
-                    w,
-                    h,
-                    BitmapAlphaMode::Premultiplied,
-                )
-                .map_err(|_| Failure::Engine)
+            } => prepare_winrt_rgba(*width, *height, pixels, max_dim)?,
+            CapturedImage::Png(_) => {
+                let decoded = decode_captured_image(image)?.to_rgba8();
+                prepare_winrt_rgba(decoded.width(), decoded.height(), decoded.as_raw(), max_dim)?
             }
-            CapturedImage::Png(png) => {
-                let stream = InMemoryRandomAccessStream::new().map_err(|_| Failure::Engine)?;
-                let writer = DataWriter::CreateDataWriter(&stream).map_err(|_| Failure::Engine)?;
-                writer.WriteBytes(png).map_err(|_| Failure::Engine)?;
-                writer
-                    .StoreAsync()
-                    .map_err(|_| Failure::Engine)?
-                    .join()
-                    .map_err(|_| Failure::Engine)?;
-                writer
-                    .FlushAsync()
-                    .map_err(|_| Failure::Engine)?
-                    .join()
-                    .map_err(|_| Failure::Engine)?;
-                stream.Seek(0).map_err(|_| Failure::Engine)?;
-                let decoder = BitmapDecoder::CreateAsync(&stream)
-                    .map_err(|_| Failure::Engine)?
-                    .join()
-                    .map_err(|_| Failure::Engine)?;
-                let width = decoder.PixelWidth().map_err(|_| Failure::Engine)?;
-                let height = decoder.PixelHeight().map_err(|_| Failure::Engine)?;
-                if let Some((scaled_w, scaled_h)) = fit_winrt_dimensions(width, height, max_dim) {
-                    let transform = BitmapTransform::new().map_err(|_| Failure::Engine)?;
-                    transform
-                        .SetScaledWidth(scaled_w)
-                        .map_err(|_| Failure::Engine)?;
-                    transform
-                        .SetScaledHeight(scaled_h)
-                        .map_err(|_| Failure::Engine)?;
-                    transform
-                        .SetInterpolationMode(BitmapInterpolationMode::Fant)
-                        .map_err(|_| Failure::Engine)?;
-                    decoder
-                        .GetSoftwareBitmapTransformedAsync(
-                            BitmapPixelFormat::Bgra8,
-                            BitmapAlphaMode::Premultiplied,
-                            &transform,
-                            ExifOrientationMode::IgnoreExifOrientation,
-                            ColorManagementMode::DoNotColorManage,
-                        )
-                        .map_err(|_| Failure::Engine)?
-                        .join()
-                        .map_err(|_| Failure::Engine)
-                } else {
-                    decoder
-                        .GetSoftwareBitmapConvertedAsync(
-                            BitmapPixelFormat::Bgra8,
-                            BitmapAlphaMode::Premultiplied,
-                        )
-                        .map_err(|_| Failure::Engine)?
-                        .join()
-                        .map_err(|_| Failure::Engine)
+        };
+        let w = i32::try_from(out_w).map_err(|_| Failure::Engine)?;
+        let h = i32::try_from(out_h).map_err(|_| Failure::Engine)?;
+        let writer = DataWriter::new().map_err(|_| Failure::Engine)?;
+        writer.WriteBytes(&bgra).map_err(|_| Failure::Engine)?;
+        let buffer = writer.DetachBuffer().map_err(|_| Failure::Engine)?;
+        SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            w,
+            h,
+            BitmapAlphaMode::Premultiplied,
+        )
+        .map_err(|_| Failure::Engine)
+    }
+
+    fn extract_winrt_text(
+        result: &windows::Media::Ocr::OcrResult,
+        table_mode: bool,
+    ) -> Result<String, Failure> {
+        let lines = result.Lines().map_err(|_| Failure::Engine)?;
+        let line_count = lines.Size().map_err(|_| Failure::Engine)?;
+        if table_mode {
+            let mut boxes = Vec::new();
+            for i in 0..line_count {
+                let line = lines.GetAt(i).map_err(|_| Failure::Engine)?;
+                if let Ok(words) = line.Words() {
+                    if let Ok(word_count) = words.Size() {
+                        for j in 0..word_count {
+                            if let Ok(word) = words.GetAt(j) {
+                                if let (Ok(rect), Ok(t)) = (word.BoundingRect(), word.Text()) {
+                                    let s = t.to_string();
+                                    if !s.trim().is_empty() {
+                                        boxes.push(TextBox {
+                                            x: f64::from(rect.X),
+                                            y: f64::from(rect.Y),
+                                            w: f64::from(rect.Width),
+                                            h: f64::from(rect.Height),
+                                            text: s,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !boxes.is_empty() {
+                return Ok(reconstruct_table_rows(&boxes));
+            }
+        }
+        let mut text = Vec::new();
+        for i in 0..line_count {
+            let line = lines.GetAt(i).map_err(|_| Failure::Engine)?;
+            if let Ok(t) = line.Text() {
+                let t = t.to_string();
+                if !t.trim().is_empty() {
+                    text.push(t);
                 }
             }
         }
+        Ok(text.join("\n"))
     }
 
     pub fn recognize(
@@ -869,24 +1317,32 @@ mod winrt {
             },
             || OcrEngine::TryCreateFromUserProfileLanguages().ok(),
         )?;
-        let result = engine
-            .RecognizeAsync(&bitmap)
-            .map_err(|_| Failure::Engine)?
-            .join()
-            .map_err(|_| Failure::Engine)?;
-        let lines = result.Lines().map_err(|_| Failure::Engine)?;
-        let mut text = Vec::new();
-        for i in 0..lines.Size().map_err(|_| Failure::Engine)? {
-            let line = lines.GetAt(i).map_err(|_| Failure::Engine)?;
-            if let Ok(t) = line.Text() {
-                let t = t.to_string();
-                if !t.trim().is_empty() {
-                    text.push(t);
-                }
+        let table_mode = options.table_mode;
+        let mut text = recognize_winrt_with_fallback(
+            &options.language,
+            &options.secondary_languages,
+            || {
+                let result = engine
+                    .RecognizeAsync(&bitmap)
+                    .map_err(|_| Failure::Engine)?
+                    .join()
+                    .map_err(|_| Failure::Engine)?;
+                extract_winrt_text(&result, table_mode)
+            },
+            |tag| {
+                let lang = Language::CreateLanguage(&tag.into()).ok()?;
+                let sec_engine = OcrEngine::TryCreateFromLanguage(&lang).ok()?;
+                let result = sec_engine.RecognizeAsync(&bitmap).ok()?.join().ok()?;
+                extract_winrt_text(&result, table_mode).ok()
+            },
+        )?;
+        if text.trim().is_empty() {
+            if let Some(qr) = decode_qr_from_captured(image) {
+                text = qr;
             }
         }
         Ok(OcrResult {
-            text: text.join("\n"),
+            text,
             confidence: None,
         })
     }
@@ -964,6 +1420,70 @@ mod tests {
         );
         assert!(result.confidence.is_some_and(|v| (0.0..=1.0).contains(&v)));
     }
+    #[test]
+    fn vision_decodes_synthetic_qr_code_and_supports_code_and_table_mode() {
+        #[rustfmt::skip]
+        const MATRIX: [&str; 21] = [
+            "#######...#.#.#######",
+            "#.....#.....#.#.....#",
+            "#.###.#.#.#...#.###.#",
+            "#.###.#.....#.#.###.#",
+            "#.###.#..#.##.#.###.#",
+            "#.....#..###..#.....#",
+            "#######.#.#.#.#######",
+            "........#.#..........",
+            "###.#####.#.###...#..",
+            "#......#...#.#.#.....",
+            ".##...#.####.###....#",
+            "...###.##..###.####.#",
+            ".##..###..##.###..#.#",
+            ".........#....#....##",
+            "#######.##..#...##...",
+            "#.....#.#.#...#..#..#",
+            "#.###.#.##..#.#.###.#",
+            "#.###.#....#.#.#.#.#.",
+            "#.###.#.##.#.##.###.#",
+            "#.....#.#..###..##.##",
+            "#######.#..#.##..##.#",
+        ];
+        let scale = 8u32;
+        let quiet = 4u32;
+        let dim = (21 + quiet * 2) * scale;
+        let mut qr = image::RgbImage::from_pixel(dim, dim, image::Rgb([255, 255, 255]));
+        for (r, row) in MATRIX.iter().enumerate() {
+            for (c, ch) in row.chars().enumerate() {
+                if ch == '#' {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            qr.put_pixel(
+                                (quiet + c as u32) * scale + dx,
+                                (quiet + r as u32) * scale + dy,
+                                image::Rgb([0, 0, 0]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(qr)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let qr_opts = RecognizeOptions {
+            language: "en-US".into(),
+            code_mode: true,
+            table_mode: true,
+            auto_detect_language: false,
+            ..RecognizeOptions::default()
+        };
+        let result = create(EngineId::MacVision)
+            .unwrap()
+            .recognize(&CapturedImage::from_png(buf.into_inner()), &qr_opts)
+            .unwrap();
+        assert_eq!(result.text, "CLIPOCR");
+        assert_eq!(result.confidence, None);
+    }
+
     #[test]
     fn non_shipped_allowlisted_engines_fail_explicitly() {
         assert!(matches!(
@@ -1098,6 +1618,7 @@ mod common_tests {
             language: "fra".into(),
             secondary_languages: vec!["".into(), "   ".into(), "\t\n".into()],
             min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+            ..RecognizeOptions::default()
         };
         let (lang, datapath) = resolve_tesseract_spec(&opts, std::slice::from_ref(&dir)).unwrap();
         assert_eq!(lang, "fra");
@@ -1109,6 +1630,7 @@ mod common_tests {
             language: "fr-CA".into(),
             secondary_languages: vec!["".into(), "  ".into(), "de-DE".into(), "deu".into()],
             min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+            ..RecognizeOptions::default()
         };
         let (lang, datapath) = resolve_tesseract_spec(&opts_unpacked, &[]).unwrap();
         assert_eq!(lang, "fra+deu");
@@ -1135,6 +1657,7 @@ mod common_tests {
                 language: "fra".into(),
                 secondary_languages: vec![bad.into()],
                 min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+                ..RecognizeOptions::default()
             };
             let (lang, resolved_dp) =
                 resolve_tesseract_spec(&bad_sec_with_dir, std::slice::from_ref(&dir)).unwrap();
@@ -1148,6 +1671,7 @@ mod common_tests {
                 language: "fra".into(),
                 secondary_languages: vec![bad.into()],
                 min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+                ..RecognizeOptions::default()
             };
             assert_eq!(
                 resolve_tesseract_spec(&bad_sec_unpacked, &[]),
@@ -1169,6 +1693,7 @@ mod common_tests {
                 language: "eng".into(),
                 secondary_languages: vec![bad.into()],
                 min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+                ..RecognizeOptions::default()
             };
             assert_eq!(
                 resolve_tesseract_spec(&bad_secondary, &[]),
@@ -1278,6 +1803,213 @@ mod common_tests {
         let (w, h, bgra) = prepare_winrt_rgba(3000, 40, &strip, 2600).unwrap();
         assert_eq!((w, h), (2600, 35));
         assert_eq!(bgra.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn reconstruct_table_rows_groups_lines_and_separates_columns_with_tabs() {
+        let boxes = vec![
+            // Intentionally unsorted to verify top-down & left-to-right sorting.
+            TextBox {
+                x: 220.0,
+                y: 52.0,
+                w: 40.0,
+                h: 16.0,
+                text: "42".into(),
+            },
+            TextBox {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 16.0,
+                text: "Item".into(),
+            },
+            TextBox {
+                x: 56.0,
+                y: 11.0,
+                w: 44.0,
+                h: 16.0,
+                text: "Name".into(),
+            },
+            TextBox {
+                x: 220.0,
+                y: 10.0,
+                w: 50.0,
+                h: 16.0,
+                text: "Count".into(),
+            },
+            TextBox {
+                x: 10.0,
+                y: 50.0,
+                w: 60.0,
+                h: 16.0,
+                text: "Apples".into(),
+            },
+        ];
+        assert_eq!(
+            reconstruct_table_rows(&boxes),
+            "Item Name\tCount\nApples\t42"
+        );
+        assert_eq!(reconstruct_table_rows(&[]), "");
+    }
+
+    #[test]
+    fn parse_tesseract_tsv_extracts_word_boxes_for_table_reconstruction() {
+        let tsv = "\
+level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
+4\t1\t1\t1\t1\t0\t10\t10\t260\t18\t-1\t
+5\t1\t1\t1\t1\t1\t10\t10\t40\t16\t95\tColA
+5\t1\t1\t1\t1\t2\t200\t11\t40\t16\t96\tColB
+5\t1\t1\t1\t2\t1\t10\t45\t30\t16\t94\t100
+5\t1\t1\t1\t2\t2\t200\t46\t30\t16\t94\t200
+";
+        let boxes = parse_tesseract_tsv(tsv);
+        assert_eq!(boxes.len(), 4);
+        assert_eq!(reconstruct_table_rows(&boxes), "ColA\tColB\n100\t200");
+    }
+
+    #[test]
+    fn normalize_linux_tag_maps_chinese_script_and_region_subtags() {
+        for (tag, expected) in [
+            ("zh-Hans", "chi_sim"),
+            ("zh-Hans-CN", "chi_sim"),
+            ("zh-CN", "chi_sim"),
+            ("zh-SG", "chi_sim"),
+            ("zh-Hant", "chi_tra"),
+            ("zh-Hant-TW", "chi_tra"),
+            ("zh-TW", "chi_tra"),
+            ("zh-HK", "chi_tra"),
+            ("zh-MO", "chi_tra"),
+            ("zh", "zh"),
+        ] {
+            assert_eq!(normalize_linux_tag(tag), expected, "tag {tag:?}");
+        }
+    }
+
+    #[test]
+    fn preprocess_tiny_for_vision_upscales_small_crops_and_skips_large() {
+        // Tiny 80x24 crop -> upscaled 2x to 160x48 PNG.
+        let tiny = CapturedImage::from_rgba(80, 24, vec![255; 80 * 24 * 4]);
+        let upscaled_png = preprocess_tiny_for_vision(&tiny)
+            .unwrap()
+            .expect("tiny crop should be upscaled");
+        let dims = image::ImageReader::with_format(
+            std::io::Cursor::new(&upscaled_png),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .unwrap();
+        assert_eq!(dims, (160, 48));
+
+        // Large 300x120 crop -> no re-encode needed.
+        let large = CapturedImage::from_rgba(300, 120, vec![255; 300 * 120 * 4]);
+        assert!(preprocess_tiny_for_vision(&large).unwrap().is_none());
+    }
+
+    #[test]
+    fn winrt_border_mean_contrast_and_secondary_fallback_behave_accurately() {
+        // Perimeter mean ignores a single stray dark pixel at (0,0).
+        let mut tiny = image::RgbaImage::from_pixel(40, 20, image::Rgba([250, 250, 250, 255]));
+        tiny.put_pixel(0, 0, image::Rgba([0, 0, 0, 255]));
+        let mean = border_mean_rgba(&tiny);
+        assert!(mean.0[0] >= 245 && mean.0[1] >= 245 && mean.0[2] >= 245);
+
+        // Dark-mode crop with light stroke inverts to dark ink on light background.
+        let mut dark = image::RgbaImage::from_pixel(60, 30, image::Rgba([20, 20, 20, 255]));
+        for x in 15..45 {
+            dark.put_pixel(x, 15, image::Rgba([230, 230, 230, 255]));
+        }
+        preprocess_winrt_contrast(&mut dark);
+        assert!(dark.get_pixel(0, 0).0[0] >= 225);
+        assert!(dark.get_pixel(30, 15).0[0] <= 35);
+
+        // Secondary fallback tries unique languages in order only when primary is empty.
+        let mut tried = Vec::new();
+        let text = recognize_winrt_with_fallback(
+            "en-US",
+            &[
+                "en-US".into(),
+                " ".into(),
+                "de-DE".into(),
+                "ja-JP".into(),
+                "de-DE".into(),
+            ],
+            || Ok("   ".into()),
+            |tag| {
+                tried.push(tag.to_owned());
+                (tag == "ja-JP").then(|| "こんにちは".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "こんにちは");
+        assert_eq!(tried, vec!["de-DE".to_owned(), "ja-JP".to_owned()]);
+
+        // Non-empty primary short-circuits without invoking secondaries.
+        let mut sec_called = false;
+        let primary_ok = recognize_winrt_with_fallback(
+            "en-US",
+            &["ja-JP".into()],
+            || Ok("hello".into()),
+            |_| {
+                sec_called = true;
+                Some("ignored".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(primary_ok, "hello");
+        assert!(!sec_called);
+    }
+
+    #[test]
+    fn decode_qr_from_gray_decodes_synthetic_version1_qr_code() {
+        // Valid ISO/IEC 18004 Version 1-L QR code matrix (21x21, mask 0) encoding "CLIPOCR".
+        #[rustfmt::skip]
+        const MATRIX: [&str; 21] = [
+            "#######...#.#.#######",
+            "#.....#.....#.#.....#",
+            "#.###.#.#.#...#.###.#",
+            "#.###.#.....#.#.###.#",
+            "#.###.#..#.##.#.###.#",
+            "#.....#..###..#.....#",
+            "#######.#.#.#.#######",
+            "........#.#..........",
+            "###.#####.#.###...#..",
+            "#......#...#.#.#.....",
+            ".##...#.####.###....#",
+            "...###.##..###.####.#",
+            ".##..###..##.###..#.#",
+            ".........#....#....##",
+            "#######.##..#...##...",
+            "#.....#.#.#...#..#..#",
+            "#.###.#.##..#.#.###.#",
+            "#.###.#....#.#.#.#.#.",
+            "#.###.#.##.#.##.###.#",
+            "#.....#.#..###..##.##",
+            "#######.#..#.##..##.#",
+        ];
+        // Blank image returns None.
+        let blank = image::GrayImage::from_pixel(64, 64, image::Luma([255]));
+        assert_eq!(decode_qr_from_gray(blank), None);
+        // Scale MATRIX with 4-module quiet zone and verify exact decoded payload.
+        let scale = 6u32;
+        let quiet = 4u32;
+        let dim = (21 + quiet * 2) * scale;
+        let mut qr = image::GrayImage::from_pixel(dim, dim, image::Luma([255]));
+        for (r, row) in MATRIX.iter().enumerate() {
+            for (c, ch) in row.chars().enumerate() {
+                if ch == '#' {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            qr.put_pixel(
+                                (quiet + c as u32) * scale + dx,
+                                (quiet + r as u32) * scale + dy,
+                                image::Luma([0]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(decode_qr_from_gray(qr).as_deref(), Some("CLIPOCR"));
     }
 }
 

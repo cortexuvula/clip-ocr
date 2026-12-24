@@ -11,6 +11,7 @@ use std::{
 };
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CAPTURE_BYTES: usize = MAX_BYTES;
 pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_PIXELS: u64 = 32_000_000;
 pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.5;
@@ -157,6 +158,22 @@ pub struct RecognizeOptions {
     pub language: String,
     pub secondary_languages: Vec<String>,
     pub min_confidence: f32,
+    pub code_mode: bool,
+    pub table_mode: bool,
+    pub auto_detect_language: bool,
+}
+pub type OcrOptions = RecognizeOptions;
+impl Default for RecognizeOptions {
+    fn default() -> Self {
+        Self {
+            language: String::new(),
+            secondary_languages: Vec::new(),
+            min_confidence: 0.0,
+            code_mode: false,
+            table_mode: false,
+            auto_detect_language: true,
+        }
+    }
 }
 impl RecognizeOptions {
     pub fn new(language: impl Into<String>) -> Self {
@@ -164,7 +181,28 @@ impl RecognizeOptions {
             language: language.into(),
             secondary_languages: Vec::new(),
             min_confidence: DEFAULT_MIN_CONFIDENCE,
+            code_mode: false,
+            table_mode: false,
+            auto_detect_language: true,
         }
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureOverrides {
+    pub collapse_line_breaks: Option<bool>,
+    pub smart_reflow: Option<bool>,
+    pub code_mode: Option<bool>,
+    pub table_mode: Option<bool>,
+    pub append: Option<bool>,
+    pub write_clipboard: Option<bool>,
+    pub language: Option<String>,
+    pub secondary_languages: Option<Vec<String>>,
+    pub min_confidence: Option<f32>,
+}
+impl CaptureOverrides {
+    pub fn should_write_clipboard(&self) -> bool {
+        self.write_clipboard.unwrap_or(true)
     }
 }
 // Deliberately not Debug/Serialize: never emit recognized text into diagnostics.
@@ -186,9 +224,15 @@ pub trait OcrEngine: Send + Sync {
 #[async_trait]
 pub trait CaptureDevice: Send + Sync {
     async fn capture(&self) -> Result<CapturedImage, CaptureError>;
+    async fn capture_last_region(&self) -> Result<CapturedImage, CaptureError> {
+        Err(CaptureError::Failed(Failure::Unavailable))
+    }
 }
 pub trait Clipboard: Send + Sync {
     fn write_text(&self, text: &str) -> Result<(), Failure>;
+    fn read_text(&self) -> Result<String, Failure> {
+        Ok(String::new())
+    }
 }
 pub trait Progress: Send {}
 impl Progress for () {}
@@ -253,19 +297,123 @@ impl Pipeline {
         collapse_line_breaks: bool,
         feedback: &dyn Feedback,
     ) -> Outcome {
+        self.run_capture_with_overrides(
+            options.clone(),
+            collapse_line_breaks,
+            false,
+            false,
+            true,
+            feedback,
+        )
+        .await
+        .0
+    }
+    pub async fn run_capture_with_overrides(
+        &self,
+        opts: OcrOptions,
+        collapse_line_breaks: bool,
+        smart_reflow: bool,
+        append: bool,
+        write_clipboard: bool,
+        feedback: &dyn Feedback,
+    ) -> (Outcome, Option<String>) {
         let Some(_flight) = InFlightGuard::acquire(&self.in_flight) else {
-            return Outcome::new(Status::InProgress);
+            return (Outcome::new(Status::InProgress), None);
         };
         // A timed-out native call cannot be killed safely. Keep a SECOND lease in
         // that worker; release the request guard but reject further captures until
         // the worker exits. Never accumulate live engines or overlap selection.
         let Some(engine_lease) = InFlightGuard::acquire(&self.engine_live) else {
-            return Outcome::new(Status::InProgress);
+            return (Outcome::new(Status::InProgress), None);
         };
         let image = match self.capture.capture().await {
             Ok(image) => image,
-            Err(e) => return e.into(),
+            Err(e) => return (e.into(), None),
         };
+        self.recognize_and_finish(
+            image,
+            engine_lease,
+            opts,
+            collapse_line_breaks,
+            smart_reflow,
+            append,
+            write_clipboard,
+            feedback,
+        )
+        .await
+    }
+    pub async fn run_last_region_with_overrides(
+        &self,
+        opts: OcrOptions,
+        collapse_line_breaks: bool,
+        smart_reflow: bool,
+        append: bool,
+        write_clipboard: bool,
+        feedback: &dyn Feedback,
+    ) -> (Outcome, Option<String>) {
+        let Some(_flight) = InFlightGuard::acquire(&self.in_flight) else {
+            return (Outcome::new(Status::InProgress), None);
+        };
+        let Some(engine_lease) = InFlightGuard::acquire(&self.engine_live) else {
+            return (Outcome::new(Status::InProgress), None);
+        };
+        let image = match self.capture.capture_last_region().await {
+            Ok(image) => image,
+            Err(e) => return (e.into(), None),
+        };
+        self.recognize_and_finish(
+            image,
+            engine_lease,
+            opts,
+            collapse_line_breaks,
+            smart_reflow,
+            append,
+            write_clipboard,
+            feedback,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_on_image(
+        &self,
+        image: CapturedImage,
+        opts: OcrOptions,
+        collapse_line_breaks: bool,
+        smart_reflow: bool,
+        append: bool,
+        write_clipboard: bool,
+        feedback: &dyn Feedback,
+    ) -> (Outcome, Option<String>) {
+        let Some(_flight) = InFlightGuard::acquire(&self.in_flight) else {
+            return (Outcome::new(Status::InProgress), None);
+        };
+        let Some(engine_lease) = InFlightGuard::acquire(&self.engine_live) else {
+            return (Outcome::new(Status::InProgress), None);
+        };
+        self.recognize_and_finish(
+            image,
+            engine_lease,
+            opts,
+            collapse_line_breaks,
+            smart_reflow,
+            append,
+            write_clipboard,
+            feedback,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn recognize_and_finish(
+        &self,
+        image: CapturedImage,
+        engine_lease: InFlightGuard,
+        options: OcrOptions,
+        collapse_line_breaks: bool,
+        smart_reflow: bool,
+        append: bool,
+        write_clipboard: bool,
+        feedback: &dyn Feedback,
+    ) -> (Outcome, Option<String>) {
         let _progress = feedback.recognizing();
         let engine = self
             .engine
@@ -273,7 +421,6 @@ impl Pipeline {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let threshold = engine.confidence_threshold();
-        let options = options.clone();
         let min_confidence = options.min_confidence;
         let task = tokio::task::spawn_blocking(move || {
             let _lease = engine_lease;
@@ -281,18 +428,14 @@ impl Pipeline {
             engine.recognize(&image, &options)
         });
         let result = match tokio::time::timeout(self.deadline, task).await {
-            Err(_) => return Outcome::failed(Failure::Timeout),
-            Ok(Err(_)) => return Outcome::failed(Failure::Engine),
-            Ok(Ok(Err(e))) => return Outcome::failed(e),
+            Err(_) => return (Outcome::failed(Failure::Timeout), None),
+            Ok(Err(_)) => return (Outcome::failed(Failure::Engine), None),
+            Ok(Ok(Err(e))) => return (Outcome::failed(e), None),
             Ok(Ok(Ok(result))) => result,
         };
-        let text = if collapse_line_breaks {
-            result.text.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else {
-            result.text.trim().to_owned()
-        };
+        let text = format_recognized_text(&result.text, collapse_line_breaks, smart_reflow);
         if text.is_empty() {
-            return Outcome::new(Status::Empty);
+            return (Outcome::new(Status::Empty), None);
         }
         let effective_threshold = if min_confidence.is_finite() {
             (min_confidence > 0.0).then(|| f64::from(min_confidence))
@@ -301,16 +444,161 @@ impl Pipeline {
         };
         if let (Some(confidence), Some(minimum)) = (result.confidence, effective_threshold) {
             if !confidence.is_finite() || confidence < minimum {
-                return Outcome::new(Status::LowConfidence);
+                return (Outcome::new(Status::LowConfidence), None);
             }
         }
-        if self.clipboard.write_text(&text).is_err() {
-            return Outcome::failed(Failure::Clipboard);
+        if write_clipboard {
+            let to_write = if append {
+                match self.clipboard.read_text() {
+                    Ok(existing) if !existing.is_empty() => format!("{existing}\n{text}"),
+                    _ => text.clone(),
+                }
+            } else {
+                text.clone()
+            };
+            if self.clipboard.write_text(&to_write).is_err() {
+                return (Outcome::failed(Failure::Clipboard), None);
+            }
         }
-        Outcome {
-            chars: text.chars().count(),
-            ..Outcome::new(Status::Copied)
+        let chars = text.chars().count();
+        (
+            Outcome {
+                chars,
+                ..Outcome::new(Status::Copied)
+            },
+            Some(text),
+        )
+    }
+}
+
+/// Format recognized text according to line-break and reflow preferences:
+/// - When `smart_reflow` is `true`, preserve paragraph breaks (`\n\n+`),
+///   de-hyphenate soft word breaks across single newlines (`foo-\nbar` ->
+///   `foobar`), and join intra-paragraph line wraps with spaces.
+/// - Otherwise preserve exact legacy `collapse_line_breaks` vs `trim()` behavior.
+pub fn format_recognized_text(raw: &str, collapse_line_breaks: bool, smart_reflow: bool) -> String {
+    if !smart_reflow {
+        return if collapse_line_breaks {
+            raw.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            raw.trim().to_owned()
+        };
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+    for line in normalized.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current_lines.is_empty() {
+                paragraphs.push(reflow_paragraph(&current_lines));
+                current_lines.clear();
+            }
+        } else {
+            current_lines.push(trimmed);
         }
+    }
+    if !current_lines.is_empty() {
+        paragraphs.push(reflow_paragraph(&current_lines));
+    }
+    paragraphs.join("\n\n")
+}
+
+fn should_dehyphenate(prev: &str, next: &str) -> Option<usize> {
+    let first_next = next.chars().next()?;
+    if !first_next.is_alphabetic() {
+        return None;
+    }
+    if let Some(stem) = prev.strip_suffix('\u{00AD}') {
+        if stem.chars().last().is_some_and(char::is_alphabetic) {
+            return Some('\u{00AD}'.len_utf8());
+        }
+        return None;
+    }
+    let stem = prev.strip_suffix('-')?;
+    let prev_char = stem.chars().last()?;
+    if !prev_char.is_alphabetic() {
+        return None;
+    }
+    if first_next.is_lowercase() {
+        return Some(1);
+    }
+    // Also de-hyphenate ALL-CAPS wrapped words (e.g. "RECOG-\nNITION").
+    let trailing_word = stem.rsplit(char::is_whitespace).next().unwrap_or("");
+    let all_upper = trailing_word.chars().count() >= 2
+        && trailing_word
+            .chars()
+            .all(|c| c.is_alphabetic() && c.is_uppercase());
+    if all_upper && first_next.is_uppercase() {
+        return Some(1);
+    }
+    None
+}
+
+fn reflow_paragraph(lines: &[&str]) -> String {
+    let mut out = String::new();
+    for &line in lines {
+        if out.is_empty() {
+            out.push_str(line);
+        } else if let Some(strip_bytes) = should_dehyphenate(&out, line) {
+            out.truncate(out.len() - strip_bytes);
+            out.push_str(line);
+        } else {
+            out.push(' ');
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Decode local image file bytes (PNG, JPEG, WebP, or TIFF) under strict byte,
+/// dimension, and allocation bounds into a `CapturedImage`.
+pub fn decode_local_image_bytes(bytes: &[u8]) -> Result<CapturedImage, Failure> {
+    if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES {
+        return Err(Failure::InvalidPng);
+    }
+    let guessed = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| Failure::InvalidPng)?;
+    let fmt = match guessed.format() {
+        Some(
+            f @ (image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Tiff),
+        ) => f,
+        _ => return Err(Failure::InvalidPng),
+    };
+    let make_reader = || {
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_DIMENSION);
+        limits.max_image_height = Some(MAX_DIMENSION);
+        limits.max_alloc = Some(MAX_PIXELS * 8);
+        reader.limits(limits);
+        reader
+    };
+    let (width, height) = make_reader()
+        .into_dimensions()
+        .map_err(|_| Failure::InvalidPng)?;
+    if width == 0
+        || height == 0
+        || width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+    {
+        return Err(Failure::InvalidPng);
+    }
+    let decoded = make_reader().decode().map_err(|_| Failure::InvalidPng)?;
+    if fmt == image::ImageFormat::Png {
+        Ok(CapturedImage::Png(bytes.to_vec()))
+    } else {
+        let rgba = decoded.to_rgba8();
+        Ok(CapturedImage::Rgba {
+            width: rgba.width(),
+            height: rgba.height(),
+            pixels: rgba.into_raw(),
+        })
     }
 }
 
@@ -477,6 +765,12 @@ mod tests {
             }
             *self.text.lock().unwrap() = text.into();
             Ok(())
+        }
+        fn read_text(&self) -> Result<String, Failure> {
+            if self.fail {
+                return Err(Failure::Clipboard);
+            }
+            Ok(self.text.lock().unwrap().clone())
         }
     }
     fn fixture(
@@ -682,8 +976,8 @@ mod tests {
         let (p, clip, _, _) = fixture("hex-0xdeadbeef", Some(0.35), false);
         let strict = RecognizeOptions {
             language: "en-US".into(),
-            secondary_languages: vec![],
             min_confidence: 0.5,
+            ..RecognizeOptions::default()
         };
         assert_eq!(
             p.run_with_options(&strict, false, &()).await.status,
@@ -693,8 +987,8 @@ mod tests {
 
         let relaxed = RecognizeOptions {
             language: "en-US".into(),
-            secondary_languages: vec![],
             min_confidence: 0.25,
+            ..RecognizeOptions::default()
         };
         assert_eq!(
             p.run_with_options(&relaxed, false, &()).await.status,
@@ -705,14 +999,178 @@ mod tests {
         let (p2, clip2, _, _) = fixture("any-conf", Some(0.05), false);
         let disabled = RecognizeOptions {
             language: "en-US".into(),
-            secondary_languages: vec![],
             min_confidence: 0.0,
+            ..RecognizeOptions::default()
         };
         assert_eq!(
             p2.run_with_options(&disabled, false, &()).await.status,
             Status::Copied
         );
         assert_eq!(*clip2.text.lock().unwrap(), "any-conf");
+    }
+    #[test]
+    fn ocr_options_default_enables_auto_detect_and_zeros_other_fields() {
+        let opts = OcrOptions::default();
+        assert!(opts.language.is_empty());
+        assert!(opts.secondary_languages.is_empty());
+        assert_eq!(opts.min_confidence, 0.0);
+        assert!(!opts.code_mode);
+        assert!(!opts.table_mode);
+        assert!(opts.auto_detect_language);
+
+        let named = RecognizeOptions::new("en-US");
+        assert_eq!(named.language, "en-US");
+        assert_eq!(named.min_confidence, DEFAULT_MIN_CONFIDENCE);
+        assert!(named.auto_detect_language);
+        assert!(!named.code_mode);
+        assert!(!named.table_mode);
+    }
+    #[test]
+    fn format_recognized_text_handles_legacy_and_smart_reflow() {
+        // Legacy modes preserved verbatim.
+        assert_eq!(
+            format_recognized_text("  hello\nworld  ", false, false),
+            "hello\nworld"
+        );
+        assert_eq!(
+            format_recognized_text("  hello\n\nworld  ", true, false),
+            "hello world"
+        );
+        // Smart reflow: preserves paragraph breaks, joins single wraps, de-hyphenates.
+        let sample = "This is a recog-\nnition test across\ntwo lines.\n\nSecond para-\ngraph with a dash -\nand a number item-\n1 plus ALL-\nCAPS.";
+        assert_eq!(
+            format_recognized_text(sample, false, true),
+            "This is a recognition test across two lines.\n\nSecond paragraph with a dash - and a number item- 1 plus ALLCAPS."
+        );
+        // CRLF and multiple blank lines collapse to clean double-newline paragraph breaks.
+        assert_eq!(
+            format_recognized_text("first-\r\nword\r\n\r\n\r\nnext\r\nline", true, true),
+            "firstword\n\nnext line"
+        );
+        // Soft hyphen U+00AD is always stripped when joining alphabetic tokens.
+        assert_eq!(
+            format_recognized_text("soft\u{00AD}\nhyphen", false, true),
+            "softhyphen"
+        );
+        // Whitespace-only input returns empty string.
+        assert_eq!(format_recognized_text("  \n \r\n\t ", false, true), "");
+    }
+    #[test]
+    fn decode_local_image_bytes_supports_png_jpeg_webp_tiff_and_rejects_bad_inputs() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            3,
+            image::Rgb([12, 34, 56]),
+        ));
+        for fmt in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Tiff,
+        ] {
+            let mut buf = Cursor::new(Vec::new());
+            img.write_to(&mut buf, fmt).unwrap();
+            let decoded = decode_local_image_bytes(&buf.into_inner()).unwrap();
+            assert!(validate_captured_image(&decoded).is_ok());
+            if fmt == image::ImageFormat::Png {
+                assert!(matches!(decoded, CapturedImage::Png(_)));
+            } else {
+                assert!(matches!(
+                    decoded,
+                    CapturedImage::Rgba {
+                        width: 4,
+                        height: 3,
+                        ..
+                    }
+                ));
+            }
+        }
+        // Empty, non-image, and oversized buffers are rejected.
+        assert_eq!(
+            decode_local_image_bytes(&[]).unwrap_err(),
+            Failure::InvalidPng
+        );
+        assert_eq!(
+            decode_local_image_bytes(b"plain text, not an image").unwrap_err(),
+            Failure::InvalidPng
+        );
+        let mut oversized = vec![0u8; MAX_CAPTURE_BYTES + 1];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            decode_local_image_bytes(&oversized).unwrap_err(),
+            Failure::InvalidPng
+        );
+    }
+    #[tokio::test]
+    async fn run_capture_with_overrides_supports_append_reflow_and_no_clipboard() {
+        let (p, clip, _, _) = fixture("recog-\nnition", Some(0.9), false);
+        *clip.text.lock().unwrap() = "existing".into();
+
+        // Append mode reads existing clipboard and joins with newline.
+        let (out, text) = p
+            .run_capture_with_overrides(
+                RecognizeOptions::new("en-US"),
+                false,
+                true,
+                true,
+                true,
+                &(),
+            )
+            .await;
+        assert_eq!(out.status, Status::Copied);
+        assert_eq!(out.chars, "recognition".chars().count());
+        assert_eq!(text.as_deref(), Some("recognition"));
+        assert_eq!(*clip.text.lock().unwrap(), "existing\nrecognition");
+
+        // write_clipboard = false returns recognized text without mutating clipboard.
+        let (out_no_clip, text_no_clip) = p
+            .run_capture_with_overrides(
+                RecognizeOptions::new("en-US"),
+                false,
+                true,
+                false,
+                false,
+                &(),
+            )
+            .await;
+        assert_eq!(out_no_clip.status, Status::Copied);
+        assert_eq!(text_no_clip.as_deref(), Some("recognition"));
+        assert_eq!(*clip.text.lock().unwrap(), "existing\nrecognition");
+    }
+    #[tokio::test]
+    async fn run_on_image_and_last_region_bypass_or_delegate_capture() {
+        let (p, clip, captures, engines) = fixture("from-image", Some(0.95), false);
+        let (out, text) = p
+            .run_on_image(
+                CapturedImage::from_png(png()),
+                RecognizeOptions::new("en-US"),
+                false,
+                false,
+                false,
+                true,
+                &(),
+            )
+            .await;
+        assert_eq!(out.status, Status::Copied);
+        assert_eq!(text.as_deref(), Some("from-image"));
+        assert_eq!(*clip.text.lock().unwrap(), "from-image");
+        assert_eq!(captures.load(Ordering::SeqCst), 0);
+        assert_eq!(engines.load(Ordering::SeqCst), 1);
+
+        // Default CaptureDevice::capture_last_region returns Unavailable.
+        let (last_out, last_text) = p
+            .run_last_region_with_overrides(
+                RecognizeOptions::new("en-US"),
+                false,
+                false,
+                false,
+                true,
+                &(),
+            )
+            .await;
+        assert_eq!(last_out.status, Status::Failed);
+        assert_eq!(last_out.reason, Some(Failure::Unavailable));
+        assert!(last_text.is_none());
     }
     #[test]
     fn guard_releases_on_panic_and_rejects_second_acquire() {

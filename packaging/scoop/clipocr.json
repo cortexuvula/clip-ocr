@@ -1,0 +1,34 @@
+{
+  "_comment": "Scoop manifest template for ClipOCR. Update `version`, `architecture.64bit.url`, and `architecture.64bit.hash` from the release SHA256SUMS.txt, or run Scoop's checkver/autoupdate script against this file.",
+  "version": "0.9.0",
+  "description": "Private, on-device screen text recognition utility (screen region, clipboard image, or local file to clipboard)",
+  "homepage": "https://clipocr.ca",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.9.0/ClipOCR_0.9.0_x64-setup.exe#/dl.7z",
+      "hash": "REPLACE_WITH_SHA256_OF_X64_SETUP_EXE"
+    }
+  },
+  "bin": "clipocr.exe",
+  "shortcuts": [
+    [
+      "clipocr.exe",
+      "ClipOCR"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/cortexuvula/clip-ocr"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v$version/ClipOCR_$version_x64-setup.exe#/dl.7z"
+      }
+    },
+    "hash": {
+      "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v$version/SHA256SUMS.txt",
+      "regex": "$sha256\\s+ClipOCR_$version_x64-setup\\.exe"
+    }
+  }
+}

@@ -2,10 +2,14 @@
 use crate::{
     capture,
     config::{self, Config},
-    core::{self, Clipboard, Failure, Feedback, Outcome, Pipeline, Progress, Status},
-    engine, ipc, storage, update,
+    core::{
+        self, CaptureOverrides, CapturedImage, Clipboard, Failure, Feedback, Outcome, Pipeline,
+        Progress, Status,
+    },
+    engine, ipc, storage, tessdata, update,
 };
 use std::{
+    collections::{HashMap, VecDeque},
     fs::File,
     path::PathBuf,
     sync::{
@@ -15,13 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     Emitter, Manager,
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
-const STATUS_PILL_DURATION: Duration = Duration::from_millis(1800);
 const ERROR_PILL_DURATION: Duration = Duration::from_secs(5);
 const PROGRESS_DROP_GRACE: Duration = Duration::from_millis(100);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(30);
@@ -33,6 +36,54 @@ const SETTINGS_DEFAULT_WIDTH: f64 = 520.0;
 const SETTINGS_DEFAULT_HEIGHT: f64 = 720.0;
 const SETTINGS_MIN_WIDTH: f64 = 420.0;
 const SETTINGS_MIN_HEIGHT: f64 = 520.0;
+const REVIEW_DEFAULT_WIDTH: f64 = 480.0;
+const REVIEW_DEFAULT_HEIGHT: f64 = 320.0;
+const REVIEW_MIN_WIDTH: f64 = 360.0;
+const REVIEW_MIN_HEIGHT: f64 = 240.0;
+const MAX_SESSION_HISTORY: usize = 10;
+const PILL_PREVIEW_MAX_CHARS: usize = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    Primary,
+    AltLines,
+    Append,
+    ClipboardImage,
+    RepeatRegion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerKind {
+    Capture,
+    RepeatLastRegion,
+    ClipboardImage,
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    text: String,
+    chars: usize,
+    timestamp: String,
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPayload {
+    pub text: String,
+    pub chars: usize,
+    pub lines: usize,
+}
+
+impl ReviewPayload {
+    fn from_text(text: String) -> Self {
+        let chars = text.chars().count();
+        let lines = if text.is_empty() {
+            0
+        } else {
+            text.lines().count()
+        };
+        Self { text, chars, lines }
+    }
+}
 
 #[derive(Default, PartialEq, Eq, Clone)]
 struct TraySnapshot {
@@ -44,10 +95,21 @@ struct TraySnapshot {
     update_notes_enabled: bool,
     permission_text: String,
     tooltip: String,
+    collapse_checked: bool,
+    code_checked: bool,
+    table_checked: bool,
+    append_checked: bool,
+    paused_checked: bool,
+    repeat_enabled: bool,
+    languages_key: (String, Vec<String>),
+    history_enabled: bool,
+    history_labels: Vec<String>,
+    icon_key: (bool, bool, bool),
 }
 
 pub struct AppState {
     pub pipeline: Pipeline,
+    platform_capture: Arc<capture::PlatformCapture>,
     config: Mutex<Config>,
     config_error: Mutex<Option<String>>,
     config_blocked: AtomicBool,
@@ -55,7 +117,9 @@ pub struct AppState {
     languages: Mutex<Vec<String>>,
     root: PathBuf,
     hotkey_active: AtomicBool,
+    shortcuts_paused: AtomicBool,
     hotkey_error: Mutex<Option<String>>,
+    hotkey_map: Mutex<HashMap<u32, HotkeyAction>>,
     ipc_bound: AtomicBool,
     autostart_active: AtomicBool,
     last_status: Mutex<Option<String>>,
@@ -63,6 +127,8 @@ pub struct AppState {
     progress_gen: AtomicU64,
     pill_lock: Mutex<()>,
     tray_snapshot: Mutex<TraySnapshot>,
+    session_history: Mutex<VecDeque<HistoryEntry>>,
+    review_buffer: Mutex<Option<ReviewPayload>>,
     tick_wake: Arc<tokio::sync::Notify>,
     explicit_quit: AtomicBool,
     restarting_for_update: AtomicBool,
@@ -70,6 +136,15 @@ pub struct AppState {
     /// neither can slip past the other's guard.
     capture_install_lock: Mutex<()>,
     capture_entering: Arc<AtomicUsize>,
+    tray_menu: Menu<tauri::Wry>,
+    repeat_item: MenuItem<tauri::Wry>,
+    toggle_collapse_item: CheckMenuItem<tauri::Wry>,
+    toggle_code_item: CheckMenuItem<tauri::Wry>,
+    toggle_table_item: CheckMenuItem<tauri::Wry>,
+    toggle_append_item: CheckMenuItem<tauri::Wry>,
+    toggle_pause_item: CheckMenuItem<tauri::Wry>,
+    lang_submenu: Submenu<tauri::Wry>,
+    history_submenu: Submenu<tauri::Wry>,
     hotkey_item: MenuItem<tauri::Wry>,
     engine_item: MenuItem<tauri::Wry>,
     permission_item: MenuItem<tauri::Wry>,
@@ -106,11 +181,39 @@ struct DesktopClipboard(tauri::AppHandle);
 impl Clipboard for DesktopClipboard {
     fn write_text(&self, text: &str) -> Result<(), Failure> {
         use tauri_plugin_clipboard_manager::ClipboardExt;
+        match self.0.clipboard().write_text(text) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                if is_wayland_session() {
+                    return capture::write_clipboard_wl_copy(text);
+                }
+                Err(Failure::Clipboard)
+            }
+        }
+    }
+
+    fn read_text(&self) -> Result<String, Failure> {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
         self.0
             .clipboard()
-            .write_text(text)
+            .read_text()
             .map_err(|_| Failure::Clipboard)
     }
+}
+
+fn read_clipboard_image(app: &tauri::AppHandle) -> Result<CapturedImage, Failure> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let img = app
+        .clipboard()
+        .read_image()
+        .map_err(|_| Failure::Unavailable)?;
+    let width = img.width();
+    let height = img.height();
+    let pixels = img.rgba().to_vec();
+    let captured = CapturedImage::from_rgba(width, height, pixels);
+    core::validate_captured_image(&captured)?;
+    Ok(captured)
 }
 fn acquire_instance_lock(path: &std::path::Path, timeout: Duration) -> Result<File, &'static str> {
     use fs2::FileExt;
@@ -217,6 +320,23 @@ fn open_screen_recording_pane() {
     });
 }
 
+fn pill_target_monitor(app: &tauri::AppHandle) -> Option<tauri::Monitor> {
+    if let (Ok(cursor), Ok(monitors)) = (app.cursor_position(), app.available_monitors()) {
+        for monitor in monitors {
+            let pos = monitor.position();
+            let size = monitor.size();
+            let left = f64::from(pos.x);
+            let top = f64::from(pos.y);
+            let right = left + f64::from(size.width);
+            let bottom = top + f64::from(size.height);
+            if cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom {
+                return Some(monitor);
+            }
+        }
+    }
+    app.primary_monitor().ok().flatten()
+}
+
 fn show_pill_on_main(app: &tauri::AppHandle, gen: u64) {
     let state = app.state::<AppState>();
     let text = {
@@ -248,7 +368,7 @@ fn show_pill_on_main(app: &tauri::AppHandle, gen: u64) {
     .focused(false)
     .inner_size(PILL_WIDTH, PILL_HEIGHT)
     .background_color(tauri::window::Color(20, 20, 24, 255));
-    if let Ok(Some(monitor)) = app.primary_monitor() {
+    if let Some(monitor) = pill_target_monitor(app) {
         let p = monitor.position();
         let (x, y) = crate::geometry::indicator_position(
             p.x,
@@ -329,6 +449,16 @@ impl Drop for ProgressIndicator {
 }
 impl Feedback for DesktopFeedback {
     fn recognizing(&self) -> Box<dyn Progress> {
+        let enabled = self
+            .0
+            .state::<AppState>()
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pill_enabled;
+        if !enabled {
+            return Box::new(());
+        }
         let gen = show_pill(&self.0, "Recognizing text…");
         Box::new(ProgressIndicator {
             app: self.0.clone(),
@@ -347,17 +477,210 @@ impl core::OcrEngine for UnsupportedEngine {
     }
 }
 
-fn status_pill_message(out: &Outcome) -> String {
-    // Fixed statuses/counts only. No recognized text or framework/helper errors.
+fn sanitize_pill_preview(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !last_space {
+                if count >= PILL_PREVIEW_MAX_CHARS {
+                    truncated = true;
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+                last_space = true;
+            }
+        } else {
+            if count >= PILL_PREVIEW_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(mapped);
+            count += 1;
+            last_space = false;
+        }
+    }
+    let trimmed = out.trim_end();
+    if truncated {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn failure_pill_label(reason: Option<Failure>) -> &'static str {
+    match reason {
+        Some(Failure::Timeout) => "OCR timed out",
+        Some(Failure::InvalidPng) => "Invalid capture image",
+        Some(Failure::Capture) => "Screen capture failed",
+        Some(Failure::Clipboard) => "Clipboard write failed",
+        Some(Failure::Engine) => "OCR engine error",
+        Some(Failure::Unsupported) => "Unsupported OCR configuration",
+        Some(Failure::UnsafeStorage) => "Unsafe storage permissions",
+        Some(Failure::Unavailable) => "OCR service unavailable",
+        None => "Capture failed — check Settings",
+    }
+}
+
+fn status_pill_message_with_preview(out: &Outcome, preview_text: Option<&str>) -> String {
     match out.status {
-        Status::Copied => format!("Copied {} characters", out.chars),
+        Status::Copied => {
+            if let Some(raw) = preview_text {
+                let snippet = sanitize_pill_preview(raw);
+                if !snippet.is_empty() {
+                    return format!("Copied ({}): {snippet}", out.chars);
+                }
+            }
+            format!("Copied {} characters", out.chars)
+        }
         Status::Cancelled => "Capture cancelled".into(),
         Status::Empty => "No text found".into(),
-        Status::PermissionDenied => "Screen Recording required".into(),
+        Status::PermissionDenied => "Screen Recording permission required".into(),
         Status::LowConfidence => "Low confidence — unchanged".into(),
         Status::InProgress => "Capture already running".into(),
-        Status::Failed => "Capture failed — check Settings".into(),
+        Status::Failed => failure_pill_label(out.reason).into(),
     }
+}
+
+#[cfg(test)]
+fn status_pill_message(out: &Outcome) -> String {
+    status_pill_message_with_preview(out, None)
+}
+
+fn play_sound_cue(success: bool) {
+    let _ = std::thread::Builder::new()
+        .name("clipocr-sound".into())
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let sound = if success {
+                    "/System/Library/Sounds/Pop.aiff"
+                } else {
+                    "/System/Library/Sounds/Basso.aiff"
+                };
+                let _ = std::process::Command::new("/usr/bin/afplay")
+                    .arg(sound)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn MessageBeep(u_type: u32) -> i32;
+                }
+                const MB_OK: u32 = 0x0000_0000;
+                const MB_ICONHAND: u32 = 0x0000_0010;
+                unsafe {
+                    MessageBeep(if success { MB_OK } else { MB_ICONHAND });
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let event = if success { "complete" } else { "dialog-error" };
+                let _ = std::process::Command::new("canberra-gtk-play")
+                    .args(["-i", event])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        });
+}
+
+fn current_hm_timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        let t = now as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+        if ok {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    let mins = (now / 60) % (24 * 60);
+    format!("{:02}:{:02}", mins / 60, mins % 60)
+}
+
+fn record_session_history(state: &AppState, text: &str) {
+    let enabled = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_history;
+    if !enabled || text.is_empty() {
+        return;
+    }
+    let entry = HistoryEntry {
+        chars: text.chars().count(),
+        timestamp: current_hm_timestamp(),
+        text: text.to_owned(),
+    };
+    let mut history = state
+        .session_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    history.push_front(entry);
+    while history.len() > MAX_SESSION_HISTORY {
+        history.pop_back();
+    }
+}
+
+fn clear_session_history(state: &AppState) {
+    state
+        .session_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn supports_repeat_region() -> bool {
+    cfg!(target_os = "windows") || is_wayland_session()
+}
+
+fn build_tray_icon_pixels(monochrome: bool, warning: bool, paused: bool) -> Vec<u8> {
+    const GREEN: [u8; 3] = [0x00, 0xFF, 0x41];
+    const MONO: [u8; 3] = [0xFF, 0xFF, 0xFF];
+    const WARN_DOT: [u8; 3] = [0xF5, 0x9E, 0x0B];
+    let rgb = if monochrome { MONO } else { GREEN };
+    let alpha = if paused { 115 } else { 255 };
+    let mut pixels = vec![0u8; 22 * 22 * 4];
+    for y in 0..22 {
+        for x in 0..22 {
+            let border = !(2..20).contains(&x) || !(2..20).contains(&y);
+            let textline = (y == 8 || y == 13) && (4..18).contains(&x);
+            let warn_badge = warning && (15..21).contains(&x) && (15..21).contains(&y);
+            if warn_badge {
+                let i = (y * 22 + x) * 4;
+                let badge_rgb = if monochrome { MONO } else { WARN_DOT };
+                pixels[i] = badge_rgb[0];
+                pixels[i + 1] = badge_rgb[1];
+                pixels[i + 2] = badge_rgb[2];
+                pixels[i + 3] = 255;
+            } else if border || textline {
+                let i = (y * 22 + x) * 4;
+                pixels[i] = rgb[0];
+                pixels[i + 1] = rgb[1];
+                pixels[i + 2] = rgb[2];
+                pixels[i + 3] = alpha;
+            }
+        }
+    }
+    pixels
 }
 
 fn diagnostic_status_label(out: &Outcome) -> String {
@@ -400,6 +723,7 @@ fn diagnostics_view(state: &AppState) -> DiagnosticsView {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        shortcuts_paused: state.shortcuts_paused.load(Ordering::SeqCst),
     }
 }
 
@@ -408,7 +732,46 @@ fn emit_diagnostics(app: &tauri::AppHandle) {
     let _ = app.emit_to("settings", "diagnostics-updated", diagnostics_view(&state));
 }
 
-pub async fn run_capture(app: &tauri::AppHandle) -> Outcome {
+fn open_review_window(app: &tauri::AppHandle, payload: ReviewPayload) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+        if let Some(w) = app_handle.get_webview_window("review") {
+            let _ = w.show();
+            let _ = w.set_focus();
+            let _ = app_handle.emit_to("review", "review-text", payload);
+            return;
+        }
+        if let Ok(w) = tauri::WebviewWindowBuilder::new(
+            &app_handle,
+            "review",
+            tauri::WebviewUrl::App("index.html?mode=review".into()),
+        )
+        .title("ClipOCR — Review Text")
+        .always_on_top(true)
+        .inner_size(REVIEW_DEFAULT_WIDTH, REVIEW_DEFAULT_HEIGHT)
+        .min_inner_size(REVIEW_MIN_WIDTH, REVIEW_MIN_HEIGHT)
+        .resizable(true)
+        .build()
+        {
+            let _ = w.set_focus();
+            let _ = app_handle.emit_to("review", "review-text", payload);
+        }
+    });
+}
+
+enum OcrSource {
+    Trigger(TriggerKind),
+    Image(CapturedImage),
+}
+
+async fn run_ocr_source(
+    app: &tauri::AppHandle,
+    source: OcrSource,
+    overrides: CaptureOverrides,
+    interactive: bool,
+) -> (Outcome, Option<String>) {
     let state = app.state::<AppState>();
     // Atomically check install-swap / restart state and register capture entry
     // so captures remain allowed during Downloading, are strictly blocked
@@ -432,9 +795,10 @@ pub async fn run_capture(app: &tauri::AppHandle) -> Outcome {
         emit_diagnostics(app);
         refresh_menu(app);
         show_status_pill(app, "Update installing");
-        return out;
+        return (out, None);
     };
-    let config = state
+
+    let base_config = state
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -444,42 +808,345 @@ pub async fn run_capture(app: &tauri::AppHandle) -> Outcome {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let options = core::RecognizeOptions {
-        language: config.language.clone(),
-        secondary_languages: config.secondary_languages.clone(),
-        min_confidence: config.min_confidence,
-    };
-    let out = if state.config_blocked.load(Ordering::SeqCst) || config.validate(&langs).is_err() {
-        Outcome::failed(Failure::Unsupported)
+
+    let mut effective_cfg = base_config.clone();
+    if let Some(ref lang) = overrides.language {
+        effective_cfg.language = lang.clone();
+    }
+    if let Some(ref sec) = overrides.secondary_languages {
+        effective_cfg.secondary_languages = sec.clone();
+    }
+    if let Some(conf) = overrides.min_confidence {
+        effective_cfg.min_confidence = conf;
+    }
+    if let Some(code_mode) = overrides.code_mode {
+        effective_cfg.code_mode = code_mode;
+    }
+    if let Some(table_mode) = overrides.table_mode {
+        effective_cfg.table_mode = table_mode;
+    }
+    effective_cfg.resolve_language(&langs);
+
+    let collapse = overrides
+        .collapse_line_breaks
+        .unwrap_or(base_config.collapse_line_breaks);
+    let smart_reflow = overrides.smart_reflow.unwrap_or(base_config.smart_reflow);
+    let append = overrides.append.unwrap_or(base_config.append_mode);
+    let requested_clipboard = overrides.should_write_clipboard();
+    let defer_to_review = interactive && requested_clipboard && base_config.review_before_copy;
+    let write_clipboard = requested_clipboard && !defer_to_review;
+
+    let (out, text) = if state.config_blocked.load(Ordering::SeqCst)
+        || effective_cfg.validate(&langs).is_err()
+    {
+        (Outcome::failed(Failure::Unsupported), None)
     } else {
-        state
-            .pipeline
-            .run_with_options(
-                &options,
-                config.collapse_line_breaks,
-                &DesktopFeedback(app.clone()),
-            )
-            .await
+        let options = effective_cfg.to_recognize_options();
+        let feedback = DesktopFeedback(app.clone());
+        match source {
+            OcrSource::Trigger(TriggerKind::Capture) => {
+                state
+                    .pipeline
+                    .run_capture_with_overrides(
+                        options,
+                        collapse,
+                        smart_reflow,
+                        append,
+                        write_clipboard,
+                        &feedback,
+                    )
+                    .await
+            }
+            OcrSource::Trigger(TriggerKind::RepeatLastRegion) => {
+                state
+                    .pipeline
+                    .run_last_region_with_overrides(
+                        options,
+                        collapse,
+                        smart_reflow,
+                        append,
+                        write_clipboard,
+                        &feedback,
+                    )
+                    .await
+            }
+            OcrSource::Trigger(TriggerKind::ClipboardImage) => match read_clipboard_image(app) {
+                Ok(image) => {
+                    state
+                        .pipeline
+                        .run_on_image(
+                            image,
+                            options,
+                            collapse,
+                            smart_reflow,
+                            append,
+                            write_clipboard,
+                            &feedback,
+                        )
+                        .await
+                }
+                Err(e) => (Outcome::failed(e), None),
+            },
+            OcrSource::Image(image) => {
+                state
+                    .pipeline
+                    .run_on_image(
+                        image,
+                        options,
+                        collapse,
+                        smart_reflow,
+                        append,
+                        write_clipboard,
+                        &feedback,
+                    )
+                    .await
+            }
+        }
     };
+
+    if defer_to_review && out.status == Status::Copied {
+        if let Some(ref recognized) = text {
+            let payload = ReviewPayload::from_text(recognized.clone());
+            *state
+                .review_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(payload.clone());
+            state.tick_wake.notify_one();
+            refresh_menu(app);
+            open_review_window(app, payload);
+            return (out, text);
+        }
+    }
+
+    if out.status == Status::Copied && write_clipboard {
+        if let Some(ref recognized) = text {
+            record_session_history(&state, recognized);
+        }
+    }
+
     *state.last_status.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(diagnostic_status_label(&out));
     emit_diagnostics(app);
     state.tick_wake.notify_one();
     refresh_menu(app);
-    notify(app, &out);
-    out
+    notify_capture(app, &out, text.as_deref());
+    (out, text)
 }
-pub fn trigger(app: &tauri::AppHandle) {
+
+pub async fn run_capture(app: &tauri::AppHandle) -> Outcome {
+    run_ocr_source(
+        app,
+        OcrSource::Trigger(TriggerKind::Capture),
+        CaptureOverrides::default(),
+        true,
+    )
+    .await
+    .0
+}
+
+fn trigger_mode(app: &tauri::AppHandle, kind: TriggerKind, overrides: CaptureOverrides) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        run_capture(&app).await;
+        run_ocr_source(&app, OcrSource::Trigger(kind), overrides, true).await;
     });
 }
+
+pub fn trigger(app: &tauri::AppHandle) {
+    trigger_mode(app, TriggerKind::Capture, CaptureOverrides::default());
+}
+
+fn trigger_image_file_picker(app: &tauri::AppHandle) {
+    use tauri_plugin_dialog::DialogExt;
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        #[cfg(target_os = "macos")]
+        let activated = {
+            let no_windows = app_handle.get_webview_window("settings").is_none()
+                && app_handle.get_webview_window("selftest").is_none()
+                && app_handle.get_webview_window("review").is_none();
+            if no_windows {
+                let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+                true
+            } else {
+                false
+            }
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app_handle
+            .dialog()
+            .file()
+            .set_title("Choose an image to OCR")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "tif", "tiff"])
+            .pick_file(move |picked| {
+                let _ = tx.send(picked);
+            });
+        let picked = rx.await.ok().flatten();
+        #[cfg(target_os = "macos")]
+        if activated
+            && app_handle.get_webview_window("settings").is_none()
+            && app_handle.get_webview_window("selftest").is_none()
+            && app_handle.get_webview_window("review").is_none()
+        {
+            let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        }
+        let Some(file_path) = picked else {
+            return;
+        };
+        let Ok(path) = file_path.into_path() else {
+            show_error_pill(&app_handle, "Unsupported file path");
+            return;
+        };
+        let read_res = tokio::task::spawn_blocking(move || -> Result<CapturedImage, Failure> {
+            use std::io::Read;
+            let file = std::fs::File::open(&path).map_err(|_| Failure::InvalidPng)?;
+            let mut bytes = Vec::new();
+            file.take(core::MAX_CAPTURE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Failure::InvalidPng)?;
+            if bytes.len() > core::MAX_CAPTURE_BYTES {
+                return Err(Failure::InvalidPng);
+            }
+            core::decode_local_image_bytes(&bytes)
+        })
+        .await;
+        match read_res {
+            Ok(Ok(image)) => {
+                run_ocr_source(
+                    &app_handle,
+                    OcrSource::Image(image),
+                    CaptureOverrides::default(),
+                    true,
+                )
+                .await;
+            }
+            _ => {
+                let out = Outcome::failed(Failure::InvalidPng);
+                notify_capture(&app_handle, &out, None);
+            }
+        }
+    });
+}
+
 struct AppRequest(tauri::AppHandle);
 #[async_trait::async_trait]
 impl ipc::RequestHandler for AppRequest {
     async fn capture(&self) -> Outcome {
-        run_capture(&self.0).await
+        run_ocr_source(
+            &self.0,
+            OcrSource::Trigger(TriggerKind::Capture),
+            CaptureOverrides::default(),
+            false,
+        )
+        .await
+        .0
+    }
+
+    async fn handle(&self, req: ipc::IpcRequest) -> ipc::IpcResponse {
+        match req {
+            ipc::IpcRequest::Capture {
+                overrides,
+                return_text,
+            } => {
+                let (outcome, text) = run_ocr_source(
+                    &self.0,
+                    OcrSource::Trigger(TriggerKind::Capture),
+                    overrides.into(),
+                    false,
+                )
+                .await;
+                ipc::IpcResponse {
+                    outcome,
+                    text: if return_text { text } else { None },
+                    languages: None,
+                    status_info: None,
+                }
+            }
+            ipc::IpcRequest::CaptureLastRegion {
+                overrides,
+                return_text,
+            } => {
+                let (outcome, text) = run_ocr_source(
+                    &self.0,
+                    OcrSource::Trigger(TriggerKind::RepeatLastRegion),
+                    overrides.into(),
+                    false,
+                )
+                .await;
+                ipc::IpcResponse {
+                    outcome,
+                    text: if return_text { text } else { None },
+                    languages: None,
+                    status_info: None,
+                }
+            }
+            ipc::IpcRequest::ClipboardImage {
+                overrides,
+                return_text,
+            } => {
+                let (outcome, text) = run_ocr_source(
+                    &self.0,
+                    OcrSource::Trigger(TriggerKind::ClipboardImage),
+                    overrides.into(),
+                    false,
+                )
+                .await;
+                ipc::IpcResponse {
+                    outcome,
+                    text: if return_text { text } else { None },
+                    languages: None,
+                    status_info: None,
+                }
+            }
+            ipc::IpcRequest::Status => {
+                let state = self.0.state::<AppState>();
+                let cfg = state
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let last_status = state
+                    .last_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let info = ipc::IpcStatusInfo {
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    engine: cfg.engine,
+                    language: cfg.language,
+                    hotkey: config::display_hotkey(&cfg.hotkey),
+                    hotkey_active: state.hotkey_active.load(Ordering::SeqCst),
+                    shortcuts_paused: state.shortcuts_paused.load(Ordering::SeqCst),
+                    permission_granted: capture::permission_granted(),
+                    ipc_bound: state.ipc_bound.load(Ordering::SeqCst),
+                    is_wayland: is_wayland_session(),
+                    supports_repeat_region: supports_repeat_region(),
+                    last_status,
+                };
+                ipc::IpcResponse {
+                    outcome: Outcome::new(Status::Copied),
+                    text: None,
+                    languages: None,
+                    status_info: Some(info),
+                }
+            }
+            ipc::IpcRequest::ListLanguages => {
+                let state = self.0.state::<AppState>();
+                if let Ok(fresh) = engine::languages() {
+                    *state.languages.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+                let langs = state
+                    .languages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                ipc::IpcResponse {
+                    outcome: Outcome::new(Status::Copied),
+                    text: None,
+                    languages: Some(langs),
+                    status_info: None,
+                }
+            }
+        }
     }
 }
 
@@ -493,16 +1160,58 @@ fn show_status_pill_for(app: &tauri::AppHandle, message: &str, duration: Duratio
 }
 
 fn show_status_pill(app: &tauri::AppHandle, message: &str) {
-    show_status_pill_for(app, message, STATUS_PILL_DURATION);
+    let duration_ms = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pill_duration_ms;
+    show_status_pill_for(app, message, Duration::from_millis(u64::from(duration_ms)));
 }
 
 fn show_error_pill(app: &tauri::AppHandle, message: &str) {
     show_status_pill_for(app, message, ERROR_PILL_DURATION);
 }
 
+fn notify_capture(app: &tauri::AppHandle, out: &Outcome, recognized_text: Option<&str>) {
+    let (pill_enabled, pill_duration_ms, pill_preview, sound_feedback) = {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            cfg.pill_enabled,
+            cfg.pill_duration_ms,
+            cfg.pill_preview,
+            cfg.sound_feedback,
+        )
+    };
+    if sound_feedback {
+        match out.status {
+            Status::Copied => play_sound_cue(true),
+            Status::Failed | Status::PermissionDenied | Status::LowConfidence => {
+                play_sound_cue(false)
+            }
+            Status::Cancelled | Status::Empty | Status::InProgress => {}
+        }
+    }
+    if !pill_enabled {
+        return;
+    }
+    let preview = if pill_preview && out.status == Status::Copied {
+        recognized_text
+    } else {
+        None
+    };
+    let message = status_pill_message_with_preview(out, preview);
+    let base_ms = u64::from(pill_duration_ms);
+    let duration = match out.status {
+        Status::Failed | Status::PermissionDenied => Duration::from_millis(base_ms.max(3000)),
+        _ => Duration::from_millis(base_ms),
+    };
+    show_status_pill_for(app, &message, duration);
+}
+
 fn notify(app: &tauri::AppHandle, out: &Outcome) {
-    let message = status_pill_message(out);
-    show_status_pill(app, &message);
+    notify_capture(app, out, None);
 }
 /// Open the canonical release page in the system browser (Rust side).
 /// The URL is validated at the POINT OF USE against the exact shape
@@ -609,10 +1318,84 @@ fn refresh_menu(app: &tauri::AppHandle) {
     });
 }
 
+fn rebuild_lang_submenu(
+    app: &tauri::AppHandle,
+    submenu: &Submenu<tauri::Wry>,
+    active_lang: &str,
+    languages: &[String],
+) {
+    if let Ok(existing) = submenu.items() {
+        for _ in 0..existing.len() {
+            let _ = submenu.remove_at(0);
+        }
+    }
+    if languages.is_empty() {
+        if let Ok(empty) = MenuItem::with_id(
+            app,
+            "lang_none",
+            "No OCR languages installed",
+            false,
+            None::<&str>,
+        ) {
+            let _ = submenu.append(&empty);
+        }
+        return;
+    }
+    for lang in languages {
+        let id = format!("lang:{lang}");
+        let checked = lang == active_lang;
+        if let Ok(item) = CheckMenuItem::with_id(app, id, lang, true, checked, None::<&str>) {
+            let _ = submenu.append(&item);
+        }
+    }
+}
+
+fn rebuild_history_submenu(
+    app: &tauri::AppHandle,
+    submenu: &Submenu<tauri::Wry>,
+    labels: &[String],
+) {
+    if let Ok(existing) = submenu.items() {
+        for _ in 0..existing.len() {
+            let _ = submenu.remove_at(0);
+        }
+    }
+    if labels.is_empty() {
+        if let Ok(empty) = MenuItem::with_id(
+            app,
+            "history_empty",
+            "No recent captures",
+            false,
+            None::<&str>,
+        ) {
+            let _ = submenu.append(&empty);
+        }
+        return;
+    }
+    for (idx, label) in labels.iter().enumerate() {
+        let id = format!("history:{idx}");
+        if let Ok(item) = MenuItem::with_id(app, id, label, true, None::<&str>) {
+            let _ = submenu.append(&item);
+        }
+    }
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        let _ = submenu.append(&sep);
+    }
+    if let Ok(clear) = MenuItem::with_id(app, "history_clear", "Clear history", true, None::<&str>)
+    {
+        let _ = submenu.append(&clear);
+    }
+}
+
 fn refresh_menu_on_main(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let config = state
         .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let languages = state
+        .languages
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -621,19 +1404,36 @@ fn refresh_menu_on_main(app: &tauri::AppHandle) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
+    let history_labels: Vec<String> = if config.session_history {
+        state
+            .session_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| format!("Item #{} ({} chars, {})", idx + 1, e.chars, e.timestamp))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Never hold a state mutex while calling a main-thread menu API: the main
     // thread can simultaneously be servicing a Settings command needing it.
     let active = state.hotkey_active.load(Ordering::SeqCst);
+    let paused = state.shortcuts_paused.load(Ordering::SeqCst);
     let wayland = is_wayland_session();
     let update_snap = state.update.snapshot();
     let update_status = update_snap.status;
+    let is_skipped = update_snap.is_skipped;
     let permission = capture::permission_granted();
     let hotkey_display = config::display_hotkey(&config.hotkey);
+    let repeat_enabled = supports_repeat_region() && state.platform_capture.has_last_region();
 
     let hotkey_text = format!(
         "Hotkey: {hotkey_display}{}",
         if wayland {
             " (compositor bind)"
+        } else if paused {
+            " — PAUSED"
         } else if active {
             ""
         } else {
@@ -641,15 +1441,21 @@ fn refresh_menu_on_main(app: &tauri::AppHandle) {
         }
     );
     let engine_text = format!(
-        "Engine: {}{}",
+        "Engine: {} ({}){}",
         engine_label(),
+        config.language,
         if config_warning {
             " — SETTINGS REQUIRED"
         } else {
             ""
         }
     );
-    let update_text = update_status.tray_label();
+    let update_text = match &update_status {
+        update::UpdateStatus::Available { latest } if is_skipped => {
+            format!("Updates: Skipped v{latest}")
+        }
+        _ => update_status.tray_label(),
+    };
     let can_install = update_snap.can_install;
     let update_action_text = match &update_status {
         update::UpdateStatus::Available { latest } => {
@@ -709,20 +1515,31 @@ fn refresh_menu_on_main(app: &tauri::AppHandle) {
         format!(
             "ClipOCR — Wayland: bind {hotkey_display} to clipocr --capture-ocr in your compositor"
         )
+    } else if paused {
+        "ClipOCR — global shortcuts paused".into()
     } else if !active {
         "ClipOCR — hotkey INACTIVE; use tray Capture".into()
     } else {
         "ClipOCR — on-device OCR".into()
     };
-    // Update text only ever APPENDS in the no-warning branch; it
-    // never displaces a capture warning.
-    let tooltip = if let (update::UpdateStatus::Available { latest }, "ClipOCR — on-device OCR") =
-        (&update_status, base.as_str())
-    {
-        format!("{base} — update v{latest} available")
+    // Update text only ever APPENDS in the no-warning branch, and is muted
+    // when the user explicitly skipped this version.
+    let tooltip = if !is_skipped {
+        if let (update::UpdateStatus::Available { latest }, "ClipOCR — on-device OCR") =
+            (&update_status, base.as_str())
+        {
+            format!("{base} — update v{latest} available")
+        } else {
+            base
+        }
     } else {
         base
     };
+
+    let has_warning = (!permission && cfg!(target_os = "macos"))
+        || config_warning
+        || (!active && !wayland && !paused);
+    let icon_key = (config.monochrome_tray_icon, has_warning, paused);
 
     let next = TraySnapshot {
         hotkey_text,
@@ -733,6 +1550,16 @@ fn refresh_menu_on_main(app: &tauri::AppHandle) {
         update_notes_enabled,
         permission_text,
         tooltip,
+        collapse_checked: config.collapse_line_breaks,
+        code_checked: config.code_mode,
+        table_checked: config.table_mode,
+        append_checked: config.append_mode,
+        paused_checked: paused,
+        repeat_enabled,
+        languages_key: (config.language.clone(), languages.clone()),
+        history_enabled: config.session_history,
+        history_labels: history_labels.clone(),
+        icon_key,
     };
     let prev = {
         let mut guard = state
@@ -762,9 +1589,63 @@ fn refresh_menu_on_main(app: &tauri::AppHandle) {
     if next.permission_text != prev.permission_text {
         let _ = state.permission_item.set_text(&next.permission_text);
     }
+    if next.collapse_checked != prev.collapse_checked {
+        let _ = state
+            .toggle_collapse_item
+            .set_checked(next.collapse_checked);
+    }
+    if next.code_checked != prev.code_checked {
+        let _ = state.toggle_code_item.set_checked(next.code_checked);
+    }
+    if next.table_checked != prev.table_checked {
+        let _ = state.toggle_table_item.set_checked(next.table_checked);
+    }
+    if next.append_checked != prev.append_checked {
+        let _ = state.toggle_append_item.set_checked(next.append_checked);
+    }
+    if next.paused_checked != prev.paused_checked {
+        let _ = state.toggle_pause_item.set_checked(next.paused_checked);
+    }
+    if next.repeat_enabled != prev.repeat_enabled {
+        let _ = state.repeat_item.set_enabled(next.repeat_enabled);
+    }
+    if next.languages_key != prev.languages_key {
+        rebuild_lang_submenu(app, &state.lang_submenu, &config.language, &languages);
+    }
+    if next.history_enabled != prev.history_enabled {
+        if next.history_enabled {
+            rebuild_history_submenu(app, &state.history_submenu, &history_labels);
+            if state.tray_menu.get("history_submenu").is_none() {
+                let insert_pos = state
+                    .tray_menu
+                    .items()
+                    .ok()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .position(|i| i.id().as_ref() == "lang_submenu")
+                            .map(|p| p + 1)
+                    })
+                    .unwrap_or(5);
+                let _ = state.tray_menu.insert(&state.history_submenu, insert_pos);
+            }
+        } else if state.tray_menu.get("history_submenu").is_some() {
+            let _ = state.tray_menu.remove(&state.history_submenu);
+        }
+    } else if next.history_enabled && next.history_labels != prev.history_labels {
+        rebuild_history_submenu(app, &state.history_submenu, &history_labels);
+    }
     if next.tooltip != prev.tooltip {
         if let Some(tray) = app.tray_by_id("clipocr") {
             let _ = tray.set_tooltip(Some(&next.tooltip));
+        }
+    }
+    if next.icon_key != prev.icon_key {
+        if let Some(tray) = app.tray_by_id("clipocr") {
+            let (mono, warn, paused_flag) = next.icon_key;
+            let pixels = build_tray_icon_pixels(mono, warn, paused_flag);
+            let _ = tray.set_icon(Some(tauri::image::Image::new_owned(pixels, 22, 22)));
+            let _ = tray.set_icon_as_template(mono && cfg!(target_os = "macos"));
         }
     }
 }
@@ -785,6 +1666,11 @@ fn sync_hotkey(app: &tauri::AppHandle, config: &Config) {
     // `register(...)` so we never grab keys under XWayland.
     if is_wayland_session() {
         let _ = shortcuts.unregister_all();
+        state
+            .hotkey_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         state.hotkey_active.store(false, Ordering::SeqCst);
         *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) =
             Some("Wayland session (bind shortcut in compositor)".to_owned());
@@ -799,15 +1685,81 @@ fn sync_hotkey(app: &tauri::AppHandle, config: &Config) {
         emit_diagnostics(app);
         return;
     }
-    let reg = shortcuts.register(config::resolve_hotkey(&config.hotkey));
-    let active = reg.is_ok();
-    let error = if reg.is_err() {
-        Some("Shortcut registration failed (conflict or unavailable)".to_owned())
-    } else {
-        None
+    let mut map = HashMap::new();
+    if state.shortcuts_paused.load(Ordering::SeqCst) {
+        *state.hotkey_map.lock().unwrap_or_else(|e| e.into_inner()) = map;
+        state.hotkey_active.store(false, Ordering::SeqCst);
+        *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("Global shortcuts paused".to_owned());
+        emit_diagnostics(app);
+        return;
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let primary_str = config::resolve_hotkey(&config.hotkey);
+    let primary_active = match config::parse_hotkey(primary_str) {
+        Ok(sc) => {
+            if shortcuts.register(sc).is_ok() {
+                map.insert(sc.id(), HotkeyAction::Primary);
+                true
+            } else {
+                errors.push("Shortcut registration failed (conflict or unavailable)".to_owned());
+                false
+            }
+        }
+        Err(_) => {
+            errors.push("Primary shortcut is invalid".to_owned());
+            false
+        }
     };
-    state.hotkey_active.store(active, Ordering::SeqCst);
-    *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+
+    let secondaries = [
+        (
+            &config.hotkey_alt_lines,
+            HotkeyAction::AltLines,
+            "Alt line-break",
+        ),
+        (&config.hotkey_append, HotkeyAction::Append, "Append"),
+        (
+            &config.hotkey_clipboard_image,
+            HotkeyAction::ClipboardImage,
+            "Clipboard image",
+        ),
+        (
+            &config.hotkey_repeat_region,
+            HotkeyAction::RepeatRegion,
+            "Repeat region",
+        ),
+    ];
+    for (raw, action, label) in secondaries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match config::parse_hotkey(trimmed) {
+            Ok(sc) => {
+                if map.contains_key(&sc.id()) {
+                    continue;
+                }
+                if shortcuts.register(sc).is_ok() {
+                    map.insert(sc.id(), action);
+                } else {
+                    errors.push(format!("{label} shortcut registration failed"));
+                }
+            }
+            Err(_) => {
+                errors.push(format!("{label} shortcut is invalid"));
+            }
+        }
+    }
+
+    *state.hotkey_map.lock().unwrap_or_else(|e| e.into_inner()) = map;
+    state.hotkey_active.store(primary_active, Ordering::SeqCst);
+    *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
     emit_diagnostics(app);
 }
 fn open_settings(app: &tauri::AppHandle) {
@@ -844,6 +1796,11 @@ pub struct SettingsView {
     update: UpdateView,
     /// Fixed non-sensitive diagnostic status fields (never OCR text).
     diagnostics: DiagnosticsView,
+    is_wayland: bool,
+    platform_os: String,
+    linux_capture: Option<capture::LinuxCaptureDiagnostics>,
+    tessdata_dirs: Vec<String>,
+    supports_repeat_region: bool,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -853,6 +1810,7 @@ pub struct DiagnosticsView {
     pub permission_granted: bool,
     pub last_status: Option<String>,
     pub hotkey_error: Option<String>,
+    pub shortcuts_paused: bool,
 }
 
 #[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
@@ -861,6 +1819,8 @@ pub struct UpdateView {
     pub seq: u64,
     /// Whether automatic background update checks are enabled.
     pub enabled: bool,
+    /// Active release channel (`"stable"` | `"beta"`).
+    pub channel: update::UpdateChannel,
     /// One of: off | not_checked | checking | up_to_date | available | downloading | installing | failed.
     pub state: String,
     pub latest: Option<String>,
@@ -885,6 +1845,10 @@ pub struct UpdateView {
     pub can_cancel: bool,
     /// True when a manual check is queued waiting for an active capture or dialog.
     pub pending_check: bool,
+    /// Persisted user-muted version, if any.
+    pub skipped_version: Option<String>,
+    /// True when `latest == skipped_version` (suppresses passive banner/tooltip).
+    pub is_skipped: bool,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -945,6 +1909,7 @@ fn update_view(manager: &update::UpdateManager) -> UpdateView {
     UpdateView {
         seq: snap.seq,
         enabled: snap.enabled,
+        channel: snap.channel,
         state: state.to_owned(),
         latest,
         notes_url,
@@ -959,6 +1924,8 @@ fn update_view(manager: &update::UpdateManager) -> UpdateView {
         can_install: snap.can_install,
         can_cancel: snap.can_cancel,
         pending_check: snap.pending_manual,
+        skipped_version: snap.skipped_version,
+        is_skipped: snap.is_skipped,
     }
 }
 
@@ -1112,7 +2079,8 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<InstallUpdateRe
     #[cfg(target_os = "macos")]
     let activated_for_dialog = {
         let no_windows = app.get_webview_window("settings").is_none()
-            && app.get_webview_window("selftest").is_none();
+            && app.get_webview_window("selftest").is_none()
+            && app.get_webview_window("review").is_none();
         if no_windows {
             let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
             true
@@ -1147,6 +2115,7 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<InstallUpdateRe
     if activated_for_dialog
         && app.get_webview_window("settings").is_none()
         && app.get_webview_window("selftest").is_none()
+        && app.get_webview_window("review").is_none()
     {
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
@@ -1531,6 +2500,19 @@ fn load_settings(
         refresh_menu(&app);
     }
     let diagnostics = diagnostics_view(&state);
+    let linux_capture = if cfg!(target_os = "linux") {
+        Some(capture::linux_capture_diagnostics())
+    } else {
+        None
+    };
+    let tessdata_dirs = if cfg!(target_os = "linux") {
+        tessdata::resolved_tessdata_dirs()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(SettingsView {
         hotkey_display: config::display_hotkey(&config.hotkey),
         config,
@@ -1545,31 +2527,36 @@ fn load_settings(
         version: env!("CARGO_PKG_VERSION"),
         update: update_view(&state.update),
         diagnostics,
+        is_wayland: is_wayland_session(),
+        platform_os: std::env::consts::OS.to_owned(),
+        linux_capture,
+        tessdata_dirs,
+        supports_repeat_region: supports_repeat_region(),
     })
 }
-#[tauri::command]
-async fn save_settings(
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
+
+async fn apply_and_save_config(
+    app: &tauri::AppHandle,
+    state: &AppState,
     mut config: Config,
-) -> Result<SettingsView, String> {
+) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
-    if window.label() != "settings" {
-        return Err("Settings window required".into());
-    }
     let languages = state
         .languages
         .lock()
         .map_err(|_| "Settings unavailable")?
         .clone();
+    config.hotkey = config::resolve_hotkey(&config.hotkey).to_owned();
+    config.hotkey_alt_lines = config.hotkey_alt_lines.trim().to_owned();
+    config.hotkey_append = config.hotkey_append.trim().to_owned();
+    config.hotkey_clipboard_image = config.hotkey_clipboard_image.trim().to_owned();
+    config.hotkey_repeat_region = config.hotkey_repeat_region.trim().to_owned();
+    config.resolve_language(&languages);
     config.validate(&languages)?;
     let save_guard = state.settings_save.lock().await;
     if state.pipeline.busy() {
         return Err("Wait for the current capture to finish before saving".into());
     }
-    config.hotkey = config::resolve_hotkey(&config.hotkey).to_owned();
-    config.resolve_language(&languages);
     let new_engine = engine::create(config.engine)
         .map_err(|_| "Engine is not shipped on this platform".to_owned())?;
     let prev_launch_at_login = state
@@ -1619,6 +2606,9 @@ async fn save_settings(
                 .autostart_active
                 .store(config.launch_at_login, Ordering::SeqCst);
         }
+        if !config.session_history {
+            clear_session_history(state);
+        }
         *state.config.lock().map_err(|_| "Settings unavailable")? = config.clone();
         *state
             .config_error
@@ -1629,14 +2619,480 @@ async fn save_settings(
         // in Settings takes effect immediately without requiring a restart.
         state.pipeline.set_engine(new_engine);
     }
-    // Update opt-in follows the saved config (default OFF).
+    // Update opt-in and release channel follow the saved config.
     state.update.set_enabled(config.update_checks);
+    state.update.set_channel(config.update_channel);
+    let _ = app.emit_to("settings", "update-state", update_view(&state.update));
     state.tick_wake.notify_one();
     // Main-thread APIs must never execute while holding the config mutex.
-    sync_hotkey(&app, &config);
-    refresh_menu(&app);
+    sync_hotkey(app, &config);
+    refresh_menu(app);
     drop(save_guard);
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_settings(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    config: Config,
+) -> Result<SettingsView, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    apply_and_save_config(&app, &state, config).await?;
     load_settings(window, app, state)
+}
+
+#[tauri::command]
+fn refresh_languages(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SettingsView, String> {
+    let view = load_settings(window, app.clone(), state)?;
+    refresh_menu(&app);
+    Ok(view)
+}
+
+#[tauri::command]
+async fn reset_settings(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SettingsView, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    let defaults = Config::default();
+    apply_and_save_config(&app, &state, defaults).await?;
+    load_settings(window, app, state)
+}
+
+#[tauri::command]
+async fn export_config(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    let exported = {
+        let cfg = state.config.lock().map_err(|_| "Settings unavailable")?;
+        cfg.export_toml()?
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Export ClipOCR settings")
+        .set_file_name("clipocr-config.toml")
+        .add_filter("TOML", &["toml"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let Some(file_path) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|_| "Unsupported export path".to_owned())?;
+    tokio::task::spawn_blocking(move || std::fs::write(&path, exported.as_bytes()))
+        .await
+        .map_err(|_| "Export failed".to_owned())?
+        .map_err(|_| "Could not write exported config file".to_owned())?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn import_config(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<SettingsView>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Import ClipOCR settings")
+        .add_filter("TOML", &["toml"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let Some(file_path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|_| "Unsupported import path".to_owned())?;
+    let raw = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(&path).map_err(|_| "Cannot read selected config file")?;
+        let mut bytes = Vec::new();
+        file.take(config::MAX_CONFIG_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Cannot read selected config file")?;
+        if bytes.len() > config::MAX_CONFIG_BYTES {
+            return Err("Config is too large".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "Config file is not valid UTF-8".into())
+    })
+    .await
+    .map_err(|_| "Import failed".to_owned())??;
+
+    let languages = state
+        .languages
+        .lock()
+        .map_err(|_| "Settings unavailable")?
+        .clone();
+    let imported = Config::import_toml(&raw, &languages)?;
+    apply_and_save_config(&app, &state, imported).await?;
+    let view = load_settings(window, app, state)?;
+    Ok(Some(view))
+}
+
+#[tauri::command]
+fn reveal_config_dir(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    let dir = storage::config_dir_path(&state.root)
+        .map_err(|_| "Unsafe private storage directory".to_owned())?;
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(&dir);
+    if spawn_detached_and_reap(cmd).is_none() {
+        return Err("Could not open config directory".into());
+    }
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn test_capture(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<Outcome, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    Ok(run_capture(&app).await)
+}
+
+struct SupportDiagnosticsContext<'a> {
+    version: &'a str,
+    os: &'a str,
+    arch: &'a str,
+    config: &'a Config,
+    diag: &'a DiagnosticsView,
+    update_view: &'a UpdateView,
+    is_wayland: bool,
+    linux_capture: Option<&'a capture::LinuxCaptureDiagnostics>,
+    tessdata_dirs: &'a [String],
+}
+
+fn format_support_diagnostics(ctx: &SupportDiagnosticsContext<'_>) -> String {
+    let mut lines = vec![
+        format!("ClipOCR Diagnostics (v{})", ctx.version),
+        format!(
+            "Platform: {}/{} (wayland={})",
+            ctx.os, ctx.arch, ctx.is_wayland
+        ),
+        format!("Engine: {:?}", ctx.config.engine),
+        format!(
+            "Language: {} (secondary: {}, auto_detect={})",
+            ctx.config.language,
+            if ctx.config.secondary_languages.is_empty() {
+                "none".to_owned()
+            } else {
+                ctx.config.secondary_languages.join(",")
+            },
+            ctx.config.auto_detect_language
+        ),
+        format!(
+            "Modes: collapse={}, smart_reflow={}, code={}, table={}, append={}, review={}",
+            ctx.config.collapse_line_breaks,
+            ctx.config.smart_reflow,
+            ctx.config.code_mode,
+            ctx.config.table_mode,
+            ctx.config.append_mode,
+            ctx.config.review_before_copy
+        ),
+        format!(
+            "Status: ipc_bound={}, autostart_active={}, permission_granted={}, shortcuts_paused={}",
+            ctx.diag.ipc_bound,
+            ctx.diag.autostart_active,
+            ctx.diag.permission_granted,
+            ctx.diag.shortcuts_paused
+        ),
+        format!(
+            "Last capture: {}",
+            ctx.diag.last_status.as_deref().unwrap_or("none")
+        ),
+        format!(
+            "Updates: enabled={}, channel={}, state={}",
+            ctx.update_view.enabled,
+            ctx.update_view.channel.as_str(),
+            ctx.update_view.state
+        ),
+    ];
+    if let Some(ref err) = ctx.diag.hotkey_error {
+        lines.push(format!("Shortcut error: {err}"));
+    }
+    if let Some(lc) = ctx.linux_capture {
+        lines.push(format!(
+            "Linux capture: session={}, backend={}, tools=[{}]",
+            lc.session,
+            lc.backend,
+            lc.available_tools.join(", ")
+        ));
+    }
+    if !ctx.tessdata_dirs.is_empty() {
+        lines.push(format!("Tessdata dirs: {}", ctx.tessdata_dirs.join(", ")));
+    }
+    lines.join("\n")
+}
+
+#[tauri::command]
+fn copy_diagnostics(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Settings unavailable")?
+        .clone();
+    let diag = diagnostics_view(&state);
+    let uview = update_view(&state.update);
+    let linux_capture = if cfg!(target_os = "linux") {
+        Some(capture::linux_capture_diagnostics())
+    } else {
+        None
+    };
+    let tessdata_dirs = if cfg!(target_os = "linux") {
+        tessdata::resolved_tessdata_dirs()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let summary = format_support_diagnostics(&SupportDiagnosticsContext {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        config: &cfg,
+        diag: &diag,
+        update_view: &uview,
+        is_wayland: is_wayland_session(),
+        linux_capture: linux_capture.as_ref(),
+        tessdata_dirs: &tessdata_dirs,
+    });
+    DesktopClipboard(app)
+        .write_text(&summary)
+        .map_err(|_| "Could not copy diagnostics to clipboard".to_owned())?;
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn complete_onboarding(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SettingsView, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Settings unavailable")?
+        .clone();
+    if !cfg.onboarding_completed {
+        cfg.onboarding_completed = true;
+        if !state.config_blocked.load(Ordering::SeqCst) {
+            let _ = cfg.save(&state.root);
+        }
+        *state.config.lock().map_err(|_| "Settings unavailable")? = cfg;
+    }
+    load_settings(window, app, state)
+}
+
+#[tauri::command]
+fn open_windows_language_settings(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg("ms-settings:regionlanguage");
+        if spawn_detached_and_reap(cmd).is_none() {
+            return Err("Could not open Windows Language Settings".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Not applicable on this platform".into())
+    }
+}
+
+#[tauri::command]
+fn skip_update_version(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    version: String,
+) -> Result<UpdateView, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    if !state.update.skip_version(version.trim()) {
+        return Err("Invalid version to skip".into());
+    }
+    let view = update_view(&state.update);
+    let _ = app.emit_to("settings", "update-state", view.clone());
+    refresh_menu(&app);
+    Ok(view)
+}
+
+#[tauri::command]
+fn clear_skipped_update(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateView, String> {
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    state.update.clear_skipped_version();
+    let view = update_view(&state.update);
+    let _ = app.emit_to("settings", "update-state", view.clone());
+    refresh_menu(&app);
+    Ok(view)
+}
+
+#[tauri::command]
+fn get_review_payload(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<ReviewPayload>, String> {
+    if window.label() != "review" {
+        return Err("Review window required".into());
+    }
+    Ok(state
+        .review_buffer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone())
+}
+
+#[tauri::command]
+fn finish_review(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    action: String,
+    text: String,
+) -> Result<Outcome, String> {
+    if window.label() != "review" {
+        return Err("Review window required".into());
+    }
+    let clip = DesktopClipboard(app.clone());
+    let (out, final_text) = match action.as_str() {
+        "cancel" => (Outcome::new(Status::Cancelled), None),
+        "copy" => {
+            if text.trim().is_empty() {
+                (Outcome::new(Status::Empty), None)
+            } else if clip.write_text(&text).is_err() {
+                (Outcome::failed(Failure::Clipboard), None)
+            } else {
+                let chars = text.chars().count();
+                (
+                    Outcome {
+                        chars,
+                        ..Outcome::new(Status::Copied)
+                    },
+                    Some(text),
+                )
+            }
+        }
+        "copy_unwrapped" => {
+            let unwrapped = core::format_recognized_text(&text, true, false);
+            if unwrapped.is_empty() {
+                (Outcome::new(Status::Empty), None)
+            } else if clip.write_text(&unwrapped).is_err() {
+                (Outcome::failed(Failure::Clipboard), None)
+            } else {
+                let chars = unwrapped.chars().count();
+                (
+                    Outcome {
+                        chars,
+                        ..Outcome::new(Status::Copied)
+                    },
+                    Some(unwrapped),
+                )
+            }
+        }
+        "append" => {
+            if text.trim().is_empty() {
+                (Outcome::new(Status::Empty), None)
+            } else {
+                let combined = match clip.read_text() {
+                    Ok(existing) if !existing.is_empty() => format!("{existing}\n{text}"),
+                    _ => text.clone(),
+                };
+                if clip.write_text(&combined).is_err() {
+                    (Outcome::failed(Failure::Clipboard), None)
+                } else {
+                    let chars = text.chars().count();
+                    (
+                        Outcome {
+                            chars,
+                            ..Outcome::new(Status::Copied)
+                        },
+                        Some(text),
+                    )
+                }
+            }
+        }
+        _ => return Err("Unknown review action".into()),
+    };
+
+    if out.status != Status::Failed {
+        *state
+            .review_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if out.status == Status::Copied {
+        if let Some(ref copied_text) = final_text {
+            record_session_history(&state, copied_text);
+        }
+    }
+    *state.last_status.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(diagnostic_status_label(&out));
+    emit_diagnostics(&app);
+    refresh_menu(&app);
+    notify_capture(&app, &out, final_text.as_deref());
+    Ok(out)
 }
 #[tauri::command]
 async fn selftest_capture(
@@ -1777,9 +3233,59 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                        trigger(app);
+                        let state = app.state::<AppState>();
+                        let action = state
+                            .hotkey_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&shortcut.id())
+                            .copied();
+                        match action {
+                            Some(HotkeyAction::Primary) => trigger(app),
+                            Some(HotkeyAction::AltLines) => {
+                                let collapse = state
+                                    .config
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .collapse_line_breaks;
+                                trigger_mode(
+                                    app,
+                                    TriggerKind::Capture,
+                                    CaptureOverrides {
+                                        collapse_line_breaks: Some(!collapse),
+                                        smart_reflow: Some(false),
+                                        ..CaptureOverrides::default()
+                                    },
+                                );
+                            }
+                            Some(HotkeyAction::Append) => {
+                                trigger_mode(
+                                    app,
+                                    TriggerKind::Capture,
+                                    CaptureOverrides {
+                                        append: Some(true),
+                                        ..CaptureOverrides::default()
+                                    },
+                                );
+                            }
+                            Some(HotkeyAction::ClipboardImage) => {
+                                trigger_mode(
+                                    app,
+                                    TriggerKind::ClipboardImage,
+                                    CaptureOverrides::default(),
+                                );
+                            }
+                            Some(HotkeyAction::RepeatRegion) => {
+                                trigger_mode(
+                                    app,
+                                    TriggerKind::RepeatLastRegion,
+                                    CaptureOverrides::default(),
+                                );
+                            }
+                            None => {}
+                        }
                     }
                 })
                 .build(),
@@ -1787,13 +3293,26 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            refresh_languages,
+            reset_settings,
+            export_config,
+            import_config,
+            reveal_config_dir,
+            test_capture,
+            copy_diagnostics,
+            complete_onboarding,
+            open_windows_language_settings,
             selftest_capture,
             request_update_check,
             open_update_page,
             install_update,
             cancel_update,
+            skip_update_version,
+            clear_skipped_update,
             progress_message,
-            open_screen_recording_settings
+            open_screen_recording_settings,
+            get_review_payload,
+            finish_review
         ])
         .setup(move |app| {
             storage::assure_private_dir(&root)
@@ -1823,6 +3342,65 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
             }
             let menu = Menu::new(app)?;
             let capture_item = MenuItem::with_id(app, "capture", "Capture", true, None::<&str>)?;
+            let clipboard_item = MenuItem::with_id(
+                app,
+                "capture_clipboard",
+                "OCR Clipboard Image",
+                true,
+                None::<&str>,
+            )?;
+            let file_item =
+                MenuItem::with_id(app, "capture_file", "OCR Image File…", true, None::<&str>)?;
+            let repeat_item = MenuItem::with_id(
+                app,
+                "capture_repeat",
+                "Repeat Last Region",
+                false,
+                None::<&str>,
+            )?;
+            let lang_submenu = Submenu::with_id(app, "lang_submenu", "Language", true)?;
+            let history_submenu =
+                Submenu::with_id(app, "history_submenu", "Recent captures", true)?;
+            let toggle_collapse_item = CheckMenuItem::with_id(
+                app,
+                "toggle_collapse",
+                "Collapse line breaks",
+                true,
+                config.collapse_line_breaks,
+                None::<&str>,
+            )?;
+            let toggle_code_item = CheckMenuItem::with_id(
+                app,
+                "toggle_code_mode",
+                "Code / Literal mode",
+                true,
+                config.code_mode,
+                None::<&str>,
+            )?;
+            let toggle_table_item = CheckMenuItem::with_id(
+                app,
+                "toggle_table_mode",
+                "Table mode",
+                true,
+                config.table_mode,
+                None::<&str>,
+            )?;
+            let toggle_append_item = CheckMenuItem::with_id(
+                app,
+                "toggle_append_mode",
+                "Append to clipboard",
+                true,
+                config.append_mode,
+                None::<&str>,
+            )?;
+            let toggle_pause_item = CheckMenuItem::with_id(
+                app,
+                "toggle_pause_shortcuts",
+                "Pause global shortcuts",
+                true,
+                false,
+                None::<&str>,
+            )?;
             let hotkey_item =
                 MenuItem::with_id(app, "hotkey", "Hotkey: INACTIVE", false, None::<&str>)?;
             let engine_item =
@@ -1847,6 +3425,16 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 MenuItem::with_id(app, "update_notes", "Release notes…", false, None::<&str>)?;
             menu.append_items(&[
                 &capture_item,
+                &clipboard_item,
+                &file_item,
+                &repeat_item,
+                &PredefinedMenuItem::separator(app)?,
+                &lang_submenu,
+                &toggle_collapse_item,
+                &toggle_code_item,
+                &toggle_table_item,
+                &toggle_append_item,
+                &toggle_pause_item,
                 &PredefinedMenuItem::separator(app)?,
                 &hotkey_item,
                 &engine_item,
@@ -1865,17 +3453,20 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 &PredefinedMenuItem::separator(app)?,
                 &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
             ])?;
+            let platform_capture = Arc::new(capture::PlatformCapture::new(root.clone()));
             let pipeline = Pipeline::new(
-                Arc::new(capture::PlatformCapture::new(root.clone())),
+                platform_capture.clone(),
                 engine::create(config.engine).unwrap_or_else(|_| Arc::new(UnsupportedEngine)),
                 Arc::new(DesktopClipboard(app.handle().clone())),
             );
             let update_manager = Arc::new(
                 update::UpdateManager::new(Arc::new(update::UreqTransport), config.update_checks)
+                    .with_channel(config.update_channel)
                     .with_state_path(root.join("update-cadence.toml")),
             );
             app.manage(AppState {
                 pipeline,
+                platform_capture,
                 config: Mutex::new(config.clone()),
                 config_error: Mutex::new(warning),
                 config_blocked: AtomicBool::new(config_blocked),
@@ -1883,7 +3474,9 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 languages: Mutex::new(languages),
                 root: root.clone(),
                 hotkey_active: AtomicBool::new(false),
+                shortcuts_paused: AtomicBool::new(false),
                 hotkey_error: Mutex::new(None),
+                hotkey_map: Mutex::new(HashMap::new()),
                 ipc_bound: AtomicBool::new(false),
                 autostart_active: AtomicBool::new(false),
                 last_status: Mutex::new(None),
@@ -1891,11 +3484,22 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 progress_gen: AtomicU64::new(0),
                 pill_lock: Mutex::new(()),
                 tray_snapshot: Mutex::new(TraySnapshot::default()),
+                session_history: Mutex::new(VecDeque::new()),
+                review_buffer: Mutex::new(None),
                 tick_wake: Arc::new(tokio::sync::Notify::new()),
                 explicit_quit: AtomicBool::new(false),
                 restarting_for_update: AtomicBool::new(false),
                 capture_install_lock: Mutex::new(()),
                 capture_entering: Arc::new(AtomicUsize::new(0)),
+                tray_menu: menu.clone(),
+                repeat_item,
+                toggle_collapse_item,
+                toggle_code_item,
+                toggle_table_item,
+                toggle_append_item,
+                toggle_pause_item,
+                lang_submenu,
+                history_submenu,
                 hotkey_item,
                 engine_item,
                 permission_item,
@@ -1907,33 +3511,146 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 #[cfg(any(unix, windows))]
                 ipc_server: Mutex::new(None),
             });
-            // Small generated icon; no external assets needed.
-            // A filled square with two text lines — reads clearly as "OCR" at
-            // menu-bar size. Rendered in "hacker" green (#00FF41), so it is not
-            // a template image (macOS would otherwise force it monochrome).
-            const GREEN: [u8; 3] = [0x00, 0xFF, 0x41];
-            let mut pixels = vec![0u8; 22 * 22 * 4];
-            for y in 0..22 {
-                for x in 0..22 {
-                    let border = !(2..20).contains(&x) || !(2..20).contains(&y);
-                    let textline = (y == 8 || y == 13) && (4..18).contains(&x);
-                    if border || textline {
-                        let i = (y * 22 + x) * 4;
-                        pixels[i] = GREEN[0];
-                        pixels[i + 1] = GREEN[1];
-                        pixels[i + 2] = GREEN[2];
-                        pixels[i + 3] = 255;
-                    }
-                }
-            }
+            let init_pixels = build_tray_icon_pixels(config.monochrome_tray_icon, false, false);
             TrayIconBuilder::with_id("clipocr")
-                .icon(tauri::image::Image::new_owned(pixels, 22, 22))
-                .icon_as_template(false)
+                .icon(tauri::image::Image::new_owned(init_pixels, 22, 22))
+                .icon_as_template(config.monochrome_tray_icon && cfg!(target_os = "macos"))
                 .menu(&menu)
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| {
-                    match event.id.as_ref() {
+                    let id = event.id.as_ref();
+                    if let Some(lang) = id.strip_prefix("lang:") {
+                        let state = app.state::<AppState>();
+                        if state.config_blocked.load(Ordering::SeqCst) {
+                            show_error_pill(app, "Fix config.toml in Settings first");
+                        } else {
+                            let langs = state
+                                .languages
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let mut next_cfg = state
+                                .config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            next_cfg.language = lang.to_owned();
+                            next_cfg.resolve_language(&langs);
+                            if next_cfg.validate(&langs).is_ok()
+                                && next_cfg.save(&state.root).is_ok()
+                            {
+                                *state.config.lock().unwrap_or_else(|e| e.into_inner()) = next_cfg;
+                            } else {
+                                show_error_pill(app, "Could not switch language");
+                            }
+                        }
+                        refresh_menu(app);
+                        return;
+                    }
+                    if let Some(idx_str) = id.strip_prefix("history:") {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            let state = app.state::<AppState>();
+                            let entry = state
+                                .session_history
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(idx)
+                                .cloned();
+                            if let Some(entry) = entry {
+                                if DesktopClipboard(app.clone())
+                                    .write_text(&entry.text)
+                                    .is_ok()
+                                {
+                                    let out = Outcome {
+                                        chars: entry.chars,
+                                        ..Outcome::new(Status::Copied)
+                                    };
+                                    notify_capture(app, &out, Some(&entry.text));
+                                } else {
+                                    show_error_pill(app, "Clipboard write failed");
+                                }
+                            }
+                        }
+                        refresh_menu(app);
+                        return;
+                    }
+                    match id {
                         "capture" => trigger(app),
+                        "capture_clipboard" => {
+                            trigger_mode(
+                                app,
+                                TriggerKind::ClipboardImage,
+                                CaptureOverrides::default(),
+                            );
+                        }
+                        "capture_file" => trigger_image_file_picker(app),
+                        "capture_repeat" => {
+                            trigger_mode(
+                                app,
+                                TriggerKind::RepeatLastRegion,
+                                CaptureOverrides::default(),
+                            );
+                        }
+                        "history_clear" => {
+                            let state = app.state::<AppState>();
+                            clear_session_history(&state);
+                            show_status_pill(app, "Recent captures cleared");
+                        }
+                        "toggle_collapse" | "toggle_code_mode" | "toggle_table_mode"
+                        | "toggle_append_mode" => {
+                            let state = app.state::<AppState>();
+                            if state.config_blocked.load(Ordering::SeqCst) {
+                                show_error_pill(app, "Fix config.toml in Settings first");
+                            } else {
+                                let mut next_cfg = state
+                                    .config
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                match id {
+                                    "toggle_collapse" => {
+                                        next_cfg.collapse_line_breaks =
+                                            !next_cfg.collapse_line_breaks;
+                                    }
+                                    "toggle_code_mode" => {
+                                        next_cfg.code_mode = !next_cfg.code_mode;
+                                    }
+                                    "toggle_table_mode" => {
+                                        next_cfg.table_mode = !next_cfg.table_mode;
+                                    }
+                                    "toggle_append_mode" => {
+                                        next_cfg.append_mode = !next_cfg.append_mode;
+                                    }
+                                    _ => {}
+                                }
+                                if next_cfg.save(&state.root).is_ok() {
+                                    *state.config.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        next_cfg;
+                                } else {
+                                    show_error_pill(app, "Could not save setting");
+                                }
+                            }
+                        }
+                        "toggle_pause_shortcuts" => {
+                            let state = app.state::<AppState>();
+                            let was_paused =
+                                state.shortcuts_paused.fetch_xor(true, Ordering::SeqCst);
+                            let now_paused = !was_paused;
+                            let cfg = state
+                                .config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            sync_hotkey(app, &cfg);
+                            show_status_pill(
+                                app,
+                                if now_paused {
+                                    "Global shortcuts paused"
+                                } else {
+                                    "Global shortcuts resumed"
+                                },
+                            );
+                        }
                         "settings" => open_settings(app),
                         "permission" => {
                             #[cfg(target_os = "macos")]
@@ -2024,6 +3741,11 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                                 if state.update.is_downloading() {
                                     state.update.cancel_download();
                                 }
+                                clear_session_history(&state);
+                                *state
+                                    .review_buffer
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
                                 state.explicit_quit.store(true, Ordering::SeqCst);
                                 app.exit(0);
                             }
@@ -2143,15 +3865,21 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } => {
+                if label == "review" {
+                    let state = app.state::<AppState>();
+                    *state
+                        .review_buffer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 #[cfg(target_os = "macos")]
-                if (label == "settings" || label == "selftest")
+                if (label == "settings" || label == "selftest" || label == "review")
                     && app.get_webview_window("settings").is_none()
                     && app.get_webview_window("selftest").is_none()
+                    && app.get_webview_window("review").is_none()
                 {
                     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = label;
             }
             tauri::RunEvent::ExitRequested { code, api, .. } => {
                 let state = app.state::<AppState>();
@@ -2175,6 +3903,12 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 }
             }
             tauri::RunEvent::Exit => {
+                let state = app.state::<AppState>();
+                clear_session_history(&state);
+                *state
+                    .review_buffer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 release_instance_resources(app);
             }
             _ => {}
@@ -2456,6 +4190,7 @@ mod tests {
         for key in [
             "seq",
             "enabled",
+            "channel",
             "state",
             "latest",
             "notes_url",
@@ -2470,6 +4205,8 @@ mod tests {
             "can_install",
             "can_cancel",
             "pending_check",
+            "skipped_version",
+            "is_skipped",
         ] {
             assert!(json0.get(key).is_some(), "missing UpdateView field {key}");
         }
@@ -2560,12 +4297,67 @@ mod tests {
             assert!(!status_pill_message(&out).is_empty());
             assert!(!diagnostic_status_label(&out).is_empty());
         }
-        let failed = Outcome::failed(Failure::Timeout);
+        for (reason, expected) in [
+            (Failure::Timeout, "OCR timed out"),
+            (Failure::InvalidPng, "Invalid capture image"),
+            (Failure::Capture, "Screen capture failed"),
+            (Failure::Clipboard, "Clipboard write failed"),
+            (Failure::Engine, "OCR engine error"),
+            (Failure::Unsupported, "Unsupported OCR configuration"),
+            (Failure::UnsafeStorage, "Unsafe storage permissions"),
+            (Failure::Unavailable, "OCR service unavailable"),
+        ] {
+            let failed = Outcome::failed(reason);
+            assert_eq!(status_pill_message(&failed), expected);
+        }
         assert_eq!(
-            status_pill_message(&failed),
-            "Capture failed — check Settings"
+            diagnostic_status_label(&Outcome::failed(Failure::Timeout)),
+            "failed (timeout)"
         );
-        assert_eq!(diagnostic_status_label(&failed), "failed (timeout)");
+        // Opt-in pill preview sanitizes control chars/newlines and truncates to <= 60 chars.
+        let long_raw = format!("line1\n\tline2 {}", "x".repeat(80));
+        let with_preview = status_pill_message_with_preview(&copied, Some(&long_raw));
+        assert!(with_preview.starts_with("Copied (42): line1 line2 "));
+        assert!(with_preview.ends_with('…'));
+        assert!(!with_preview.contains('\n'));
+    }
+
+    #[test]
+    fn tray_icon_and_support_diagnostics_are_well_formed() {
+        let green = build_tray_icon_pixels(false, false, false);
+        let mono_warn = build_tray_icon_pixels(true, true, true);
+        assert_eq!(green.len(), 22 * 22 * 4);
+        assert_eq!(mono_warn.len(), 22 * 22 * 4);
+        assert_ne!(green, mono_warn);
+
+        let mgr =
+            update::UpdateManager::with_version(Arc::new(update::UreqTransport), false, "0.9.0");
+        let uview = update_view(&mgr);
+        assert_eq!(uview.channel, update::UpdateChannel::Stable);
+        assert!(!uview.is_skipped);
+        assert_eq!(uview.skipped_version, None);
+
+        let diag = DiagnosticsView {
+            ipc_bound: true,
+            autostart_active: false,
+            permission_granted: true,
+            last_status: Some("copied (12 chars)".into()),
+            hotkey_error: None,
+            shortcuts_paused: false,
+        };
+        let summary = format_support_diagnostics(&SupportDiagnosticsContext {
+            version: "0.9.0",
+            os: "macos",
+            arch: "aarch64",
+            config: &Config::default(),
+            diag: &diag,
+            update_view: &uview,
+            is_wayland: false,
+            linux_capture: None,
+            tessdata_dirs: &[],
+        });
+        assert!(summary.contains("ClipOCR Diagnostics (v0.9.0)"));
+        assert!(summary.contains("ipc_bound=true"));
     }
     #[cfg(unix)]
     #[test]

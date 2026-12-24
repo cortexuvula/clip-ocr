@@ -1,21 +1,252 @@
 //! Local request/reply supplements Tauri's single-instance plugin: that plugin's
 //! fire-and-forget callback cannot provide the CLI's terminal exit contract.
-use crate::core::{Failure, Outcome};
+use crate::core::{CaptureOverrides, EngineId, Failure, Outcome};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use std::path::PathBuf;
 use std::{path::Path, sync::Arc, time::Duration};
 pub const REQUEST: &[u8] = b"--capture-ocr\n";
+pub const MAX_REQUEST_BYTES: usize = 4096;
+pub const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SECONDARY_LANGUAGES: usize = 32;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(640);
 const COLD_START_TIMEOUT: Duration = Duration::from_secs(20);
 const COLD_START_POLL: Duration = Duration::from_millis(50);
+
+/// Strictly allowlisted per-capture overrides accepted over local IPC.
+/// Uses `deny_unknown_fields` so unknown keys (such as remote engine overrides)
+/// always fail closed at deserialization.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IpcCaptureOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collapse_line_breaks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_reflow: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub append: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_clipboard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_languages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f32>,
+}
+
+impl From<CaptureOverrides> for IpcCaptureOverrides {
+    fn from(o: CaptureOverrides) -> Self {
+        Self {
+            collapse_line_breaks: o.collapse_line_breaks,
+            smart_reflow: o.smart_reflow,
+            code_mode: o.code_mode,
+            table_mode: o.table_mode,
+            append: o.append,
+            write_clipboard: o.write_clipboard,
+            language: o.language,
+            secondary_languages: o.secondary_languages,
+            min_confidence: o.min_confidence,
+        }
+    }
+}
+
+impl From<IpcCaptureOverrides> for CaptureOverrides {
+    fn from(o: IpcCaptureOverrides) -> Self {
+        Self {
+            collapse_line_breaks: o.collapse_line_breaks,
+            smart_reflow: o.smart_reflow,
+            code_mode: o.code_mode,
+            table_mode: o.table_mode,
+            append: o.append,
+            write_clipboard: o.write_clipboard,
+            language: o.language,
+            secondary_languages: o.secondary_languages,
+            min_confidence: o.min_confidence,
+        }
+    }
+}
+
+impl IpcCaptureOverrides {
+    pub fn is_valid(&self) -> bool {
+        if let Some(conf) = self.min_confidence {
+            if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
+                return false;
+            }
+        }
+        if let Some(ref sec) = self.secondary_languages {
+            if sec.len() > MAX_SECONDARY_LANGUAGES {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Strictly-typed local IPC request accepted by the resident.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IpcRequest {
+    Capture {
+        #[serde(default)]
+        overrides: IpcCaptureOverrides,
+        #[serde(default)]
+        return_text: bool,
+    },
+    CaptureLastRegion {
+        #[serde(default)]
+        overrides: IpcCaptureOverrides,
+        #[serde(default)]
+        return_text: bool,
+    },
+    ClipboardImage {
+        #[serde(default)]
+        overrides: IpcCaptureOverrides,
+        #[serde(default)]
+        return_text: bool,
+    },
+    Status,
+    ListLanguages,
+}
+
+impl IpcRequest {
+    pub fn wants_text(&self) -> bool {
+        match self {
+            Self::Capture { return_text, .. }
+            | Self::CaptureLastRegion { return_text, .. }
+            | Self::ClipboardImage { return_text, .. } => *return_text,
+            Self::Status | Self::ListLanguages => false,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Capture { overrides, .. }
+            | Self::CaptureLastRegion { overrides, .. }
+            | Self::ClipboardImage { overrides, .. } => overrides.is_valid(),
+            Self::Status | Self::ListLanguages => true,
+        }
+    }
+
+    /// Encode the request wire frame. The plain default capture uses the legacy
+    /// `b"--capture-ocr\n"` frame for full backward compatibility; all other
+    /// actions serialize as compact JSON terminated by `\n` within
+    /// `MAX_REQUEST_BYTES`.
+    pub fn encode(&self) -> Result<Vec<u8>, Failure> {
+        if !self.is_valid() {
+            return Err(Failure::Unavailable);
+        }
+        if matches!(
+            self,
+            Self::Capture {
+                overrides,
+                return_text: false
+            } if *overrides == IpcCaptureOverrides::default()
+        ) {
+            return Ok(REQUEST.to_vec());
+        }
+        let mut bytes = serde_json::to_vec(self).map_err(|_| Failure::Unavailable)?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(Failure::Unavailable);
+        }
+        Ok(bytes)
+    }
+}
+
+/// Parse an incoming IPC request frame (legacy `--capture-ocr\n` or bounded
+/// strictly-typed JSON). Returns `None` on malformed, unknown-field, or
+/// oversized payloads.
+pub fn parse_request(bytes: &[u8]) -> Option<IpcRequest> {
+    if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
+        return None;
+    }
+    if bytes == REQUEST {
+        return Some(IpcRequest::Capture {
+            overrides: IpcCaptureOverrides::default(),
+            return_text: false,
+        });
+    }
+    if !bytes.starts_with(b"{") {
+        return None;
+    }
+    let trimmed = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    let req: IpcRequest = serde_json::from_slice(trimmed).ok()?;
+    req.is_valid().then_some(req)
+}
+
+/// Privacy-safe resident status snapshot returned by `IpcRequest::Status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcStatusInfo {
+    pub version: String,
+    pub engine: EngineId,
+    pub language: String,
+    pub hotkey: String,
+    pub hotkey_active: bool,
+    pub shortcuts_paused: bool,
+    pub permission_granted: bool,
+    pub ipc_bound: bool,
+    pub is_wayland: bool,
+    pub supports_repeat_region: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+}
+
+/// Backward-compatible IPC reply. When `text`, `languages`, and `status_info`
+/// are `None`, this serializes identically to [`Outcome`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcResponse {
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub languages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_info: Option<IpcStatusInfo>,
+}
+
+impl IpcResponse {
+    pub fn from_outcome(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            text: None,
+            languages: None,
+            status_info: None,
+        }
+    }
+
+    pub fn failed(reason: Failure) -> Self {
+        Self::from_outcome(Outcome::failed(reason))
+    }
+}
+
 pub fn wants_capture(args: &[String]) -> bool {
     args.len() == 2 && args[1] == "--capture-ocr"
 }
 #[async_trait]
 pub trait RequestHandler: Send + Sync {
     async fn capture(&self) -> Outcome;
+    async fn handle(&self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Capture {
+                overrides,
+                return_text: false,
+            } if overrides == IpcCaptureOverrides::default() => {
+                IpcResponse::from_outcome(self.capture().await)
+            }
+            _ => IpcResponse::failed(Failure::Unsupported),
+        }
+    }
 }
 
 fn is_lock_contended(err: &std::io::Error) -> bool {
@@ -123,7 +354,7 @@ pub async fn serve_with_shutdown(
 }
 
 /// Handle owning a Unix CLI socket server shutdown channel (mirroring Windows
-/// [`ServerHandle`]). Calling [`Self::shutdown`] (or dropping) signals the
+/// `ServerHandle`). Calling [`Self::shutdown`] (or dropping) signals the
 /// accept loop to exit and removes our owned socket file if still present.
 #[cfg(unix)]
 #[derive(Debug)]
@@ -169,19 +400,30 @@ async fn respond(mut stream: tokio::net::UnixStream, handler: Arc<dyn RequestHan
     let mut request = Vec::new();
     let read = tokio::time::timeout(
         Duration::from_secs(2),
-        (&mut stream).take(64).read_to_end(&mut request),
+        (&mut stream)
+            .take((MAX_REQUEST_BYTES + 1) as u64)
+            .read_to_end(&mut request),
     )
     .await;
-    let out = if matches!(read, Ok(Ok(_))) && request == REQUEST {
-        // Catch unexpected orchestration panic as a failed terminal response.
-        match tokio::spawn(async move { handler.capture().await }).await {
-            Ok(out) => out,
-            Err(_) => Outcome::failed(Failure::Engine),
+    let resp = if matches!(read, Ok(Ok(_))) {
+        if let Some(parsed) = parse_request(&request) {
+            let wants_text = parsed.wants_text();
+            // Catch unexpected orchestration panic as a failed terminal response.
+            let mut out = match tokio::spawn(async move { handler.handle(parsed).await }).await {
+                Ok(resp) => resp,
+                Err(_) => IpcResponse::failed(Failure::Engine),
+            };
+            if !wants_text {
+                out.text = None;
+            }
+            out
+        } else {
+            IpcResponse::failed(Failure::Unavailable)
         }
     } else {
-        Outcome::failed(Failure::Unavailable)
+        IpcResponse::failed(Failure::Unavailable)
     };
-    if let Ok(mut bytes) = serde_json::to_vec(&out) {
+    if let Ok(mut bytes) = serde_json::to_vec(&resp) {
         bytes.push(b'\n');
         let _ = stream.write_all(&bytes).await;
     }
@@ -254,13 +496,36 @@ fn connect_or_launch_with_timeout(
     }
 }
 #[cfg(unix)]
-pub fn client(root: &Path) -> Outcome {
+fn unix_exchange(mut stream: std::os::unix::net::UnixStream, payload: &[u8]) -> IpcResponse {
+    use std::io::{Read, Write};
+    let fail = || IpcResponse::failed(Failure::Unavailable);
+    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+    if stream.write_all(payload).is_err() || stream.shutdown(std::net::Shutdown::Write).is_err() {
+        return fail();
+    }
+    let mut bytes = Vec::new();
+    if stream
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return fail();
+    }
+    // Never retry a sent request: a lost response must not cause a second capture.
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| fail())
+}
+
+#[cfg(unix)]
+pub fn client_request(root: &Path, req: &IpcRequest) -> IpcResponse {
     use std::{
-        io::{Read, Write},
         os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
-    let fail = || Outcome::failed(Failure::Unavailable);
+    let fail = || IpcResponse::failed(Failure::Unavailable);
+    let Ok(payload) = req.encode() else {
+        return fail();
+    };
     let connection = connect_or_launch(root, || {
         Command::new(std::env::current_exe()?)
             .process_group(0)
@@ -270,28 +535,73 @@ pub fn client(root: &Path) -> Outcome {
             .spawn()?;
         Ok(())
     });
-    let Ok(mut stream) = connection else {
+    let Ok(stream) = connection else {
         return fail();
     };
-    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-    if stream.write_all(REQUEST).is_err() || stream.shutdown(std::net::Shutdown::Write).is_err() {
-        return fail();
-    }
-    let mut bytes = Vec::new();
-    if stream.take(4096).read_to_end(&mut bytes).is_err() {
-        return fail();
-    }
-    // Never retry a sent request: a lost response must not cause a second capture.
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| fail())
+    unix_exchange(stream, &payload)
 }
 
-/// Maximum request frame read in one message (well above `REQUEST.len()`).
+#[cfg(unix)]
+pub fn try_client_request_if_running(root: &Path, req: &IpcRequest) -> Option<IpcResponse> {
+    let payload = req.encode().ok()?;
+    let stream = std::os::unix::net::UnixStream::connect(root.join("cli.sock")).ok()?;
+    Some(unix_exchange(stream, &payload))
+}
+
+#[cfg(unix)]
+pub fn client(root: &Path) -> Outcome {
+    client_request(
+        root,
+        &IpcRequest::Capture {
+            overrides: IpcCaptureOverrides::default(),
+            return_text: false,
+        },
+    )
+    .outcome
+}
+
+/// Cross-platform CLI helper: connect (cold-starting the resident if needed)
+/// and send a typed [`IpcRequest`].
+pub fn send_request(root: &Path, req: &IpcRequest) -> IpcResponse {
+    #[cfg(unix)]
+    {
+        client_request(root, req)
+    }
+    #[cfg(windows)]
+    {
+        named_client_request(root, req)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, req);
+        IpcResponse::failed(Failure::Unsupported)
+    }
+}
+
+/// Connect to an ALREADY-running resident without cold-starting one.
+/// Returns `None` if no resident is currently listening.
+pub fn try_send_request_if_running(root: &Path, req: &IpcRequest) -> Option<IpcResponse> {
+    #[cfg(unix)]
+    {
+        try_client_request_if_running(root, req)
+    }
+    #[cfg(windows)]
+    {
+        try_named_client_request_if_running(root, req)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, req);
+        None
+    }
+}
+
+/// Maximum request frame read in one message (matches `MAX_REQUEST_BYTES`).
 /// On Windows `PipeMode::Message`, any single write exceeding this triggers
 /// `ERROR_MORE_DATA` (234), rejecting oversized requests immediately with
 /// zero extra-byte probe delay.
 #[cfg(any(windows, test))]
-const MAX_REQUEST_FRAME: usize = 64;
+const MAX_REQUEST_FRAME: usize = MAX_REQUEST_BYTES;
 
 /// Hard deadline for one request exchange; mirrors the Unix socket server's
 /// 2s read deadline (and bounds a silent client that withholds its request).
@@ -365,29 +675,34 @@ where
         ),
         _ => false,
     };
-    let out = if let Ok(Ok(n)) = read {
-        if n == REQUEST.len() && &buf[..n] == REQUEST {
+    let resp = if let Ok(Ok(n)) = read {
+        if let Some(parsed) = parse_request(&buf[..n]) {
+            let wants_text = parsed.wants_text();
             // Panic parity with the Unix responder (ipc.rs `respond`): a
             // panicking handler becomes a typed Engine failure instead of
             // unwinding through serve_blocking's block_on and silently
             // killing the clipocr-ipc thread until app restart.
-            match tokio::spawn(async move { handler.capture().await }).await {
-                Ok(out) => out,
-                Err(_) => Outcome::failed(Failure::Engine),
+            let mut out = match tokio::spawn(async move { handler.handle(parsed).await }).await {
+                Ok(resp) => resp,
+                Err(_) => IpcResponse::failed(Failure::Engine),
+            };
+            if !wants_text {
+                out.text = None;
             }
+            out
         } else {
-            Outcome::failed(Failure::Unavailable)
+            IpcResponse::failed(Failure::Unavailable)
         }
     } else {
         // Timeout or read error (including Windows ERROR_MORE_DATA = 234 on
         // messages exceeding MAX_REQUEST_FRAME): fail closed without dispatch.
-        Outcome::failed(Failure::Unavailable)
+        IpcResponse::failed(Failure::Unavailable)
     };
     if client_gone {
         // No reader left; never enter the reply-write block on this path.
-        return out;
+        return resp.outcome;
     }
-    if let Ok(mut bytes) = serde_json::to_vec(&out) {
+    if let Ok(mut bytes) = serde_json::to_vec(&resp) {
         bytes.push(b'\n');
         // Bound the reply too: a server-side pipe flush can block until the
         // client drains the pipe, so a silent client must not pin the
@@ -398,29 +713,30 @@ where
         })
         .await;
     }
-    out
+    resp.outcome
 }
 
 /// Bounded CLI-side exchange for the Windows named-pipe transport (and duplex
 /// streams in tests). Mirrors the Unix client's 2 s write / 640 s read timeout
-/// and 4096-byte reply cap so a stalled server or impostor can neither hang
-/// the CLI nor balloon its memory.
+/// and bounded reply cap so a stalled server or impostor can neither hang the
+/// CLI nor balloon its memory.
 #[cfg(any(windows, test))]
-async fn client_exchange_bounded<S>(
+async fn client_exchange_bounded_request<S>(
     mut stream: S,
+    payload: &[u8],
     write_timeout: Duration,
     read_timeout: Duration,
-) -> Outcome
+) -> IpcResponse
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let fail = || Outcome::failed(Failure::Unavailable);
+    let fail = || IpcResponse::failed(Failure::Unavailable);
     let write_ok = tokio::time::timeout(write_timeout, async {
-        stream.write_all(REQUEST).await?;
+        stream.write_all(payload).await?;
         // Flush the request. This is NOT a half-close on the pipe transport
         // (poll_shutdown is poll_flush there), which is exactly why the server
-        // completes on the fixed request size instead of waiting for an EOF.
+        // completes on a single message read instead of waiting for an EOF.
         let _ = stream.shutdown().await;
         Ok::<(), std::io::Error>(())
     })
@@ -429,13 +745,30 @@ where
         return fail();
     }
     let mut bytes = Vec::new();
-    let read_ok =
-        tokio::time::timeout(read_timeout, stream.take(4096).read_to_end(&mut bytes)).await;
+    let read_ok = tokio::time::timeout(
+        read_timeout,
+        stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut bytes),
+    )
+    .await;
     if !matches!(read_ok, Ok(Ok(_))) {
         return fail();
     }
     // Never retry a sent request: a lost response must not cause a second capture.
     serde_json::from_slice(&bytes).unwrap_or_else(|_| fail())
+}
+
+#[cfg(test)]
+async fn client_exchange_bounded<S>(
+    stream: S,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Outcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    client_exchange_bounded_request(stream, REQUEST, write_timeout, read_timeout)
+        .await
+        .outcome
 }
 
 #[cfg(windows)]
@@ -777,10 +1110,13 @@ mod named {
     }
 
     /// CLI side: connect to the resident (cold-starting it if needed), send the
-    /// request, and return the parsed terminal outcome without retrying.
-    pub fn client(root: &Path) -> Outcome {
+    /// typed request, and return the parsed response without retrying.
+    pub fn client_request(root: &Path, req: &IpcRequest) -> IpcResponse {
         use std::os::windows::process::CommandExt;
-        let fail = || Outcome::failed(Failure::Unavailable);
+        let fail = || IpcResponse::failed(Failure::Unavailable);
+        let Ok(payload) = req.encode() else {
+            return fail();
+        };
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -802,8 +1138,45 @@ mod named {
             else {
                 return fail();
             };
-            client_exchange_bounded(pipe, CLIENT_WRITE_TIMEOUT, CLIENT_READ_TIMEOUT).await
+            client_exchange_bounded_request(
+                pipe,
+                &payload,
+                CLIENT_WRITE_TIMEOUT,
+                CLIENT_READ_TIMEOUT,
+            )
+            .await
         })
+    }
+
+    pub fn try_client_request_if_running(root: &Path, req: &IpcRequest) -> Option<IpcResponse> {
+        let payload = req.encode().ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(async move {
+            let pipe = try_open_existing(&pipe_name(root)).await.ok()?;
+            Some(
+                client_exchange_bounded_request(
+                    pipe,
+                    &payload,
+                    CLIENT_WRITE_TIMEOUT,
+                    CLIENT_READ_TIMEOUT,
+                )
+                .await,
+            )
+        })
+    }
+
+    pub fn client(root: &Path) -> Outcome {
+        client_request(
+            root,
+            &IpcRequest::Capture {
+                overrides: IpcCaptureOverrides::default(),
+                return_text: false,
+            },
+        )
+        .outcome
     }
 }
 
@@ -888,6 +1261,16 @@ pub fn spawn_server(
 #[cfg(windows)]
 pub fn named_client(root: &Path) -> Outcome {
     named::client(root)
+}
+
+#[cfg(windows)]
+pub fn named_client_request(root: &Path, req: &IpcRequest) -> IpcResponse {
+    named::client_request(root, req)
+}
+
+#[cfg(windows)]
+pub fn try_named_client_request_if_running(root: &Path, req: &IpcRequest) -> Option<IpcResponse> {
+    named::try_client_request_if_running(root, req)
 }
 
 #[cfg(all(test, unix))]
@@ -1162,7 +1545,8 @@ mod respond_bounded_tests {
     #[test]
     fn read_bounds_pin_the_shared_contract() {
         assert_eq!(REQUEST_DEADLINE, Duration::from_secs(2));
-        assert_eq!(MAX_REQUEST_FRAME, 64);
+        assert_eq!(MAX_REQUEST_FRAME, MAX_REQUEST_BYTES);
+        assert_eq!(MAX_REQUEST_BYTES, 4096);
         assert_eq!(CLIENT_WRITE_TIMEOUT, Duration::from_secs(2));
         assert_eq!(CLIENT_READ_TIMEOUT, Duration::from_secs(640));
         assert_eq!(COLD_START_TIMEOUT, Duration::from_secs(20));
@@ -1172,6 +1556,56 @@ mod respond_bounded_tests {
         assert_eq!(PIPE_REBIND_MAX_BACKOFF, Duration::from_millis(500));
         assert_eq!(PIPE_REBIND_MAX_ATTEMPTS, 16);
         assert_eq!(REQUEST.len(), 14);
+    }
+
+    #[test]
+    fn parse_request_accepts_legacy_and_typed_json_and_rejects_unknown_or_oversized() {
+        assert_eq!(
+            parse_request(REQUEST),
+            Some(IpcRequest::Capture {
+                overrides: IpcCaptureOverrides::default(),
+                return_text: false,
+            })
+        );
+        let typed = IpcRequest::Capture {
+            overrides: IpcCaptureOverrides {
+                collapse_line_breaks: Some(true),
+                code_mode: Some(true),
+                language: Some("en-US".into()),
+                min_confidence: Some(0.4),
+                ..IpcCaptureOverrides::default()
+            },
+            return_text: true,
+        };
+        let encoded = typed.encode().unwrap();
+        assert_eq!(parse_request(&encoded), Some(typed));
+
+        assert_eq!(
+            parse_request(br#"{"action":"status"}"#),
+            Some(IpcRequest::Status)
+        );
+        assert_eq!(
+            parse_request(br#"{"action":"list_languages"}"#),
+            Some(IpcRequest::ListLanguages)
+        );
+        // Unknown fields at top level or inside overrides must fail closed.
+        assert!(parse_request(br#"{"action":"capture","engine":"remote"}"#).is_none());
+        assert!(
+            parse_request(br#"{"action":"capture","overrides":{"engine":"remote"}}"#).is_none()
+        );
+        // Invalid min_confidence bounds must fail closed.
+        assert!(
+            parse_request(br#"{"action":"capture","overrides":{"min_confidence":1.5}}"#).is_none()
+        );
+        assert!(
+            parse_request(br#"{"action":"capture","overrides":{"min_confidence":-0.1}}"#).is_none()
+        );
+        // Oversized payload fails closed.
+        let huge = format!(
+            r#"{{"action":"capture","overrides":{{"language":"{}"}}}}"#,
+            "a".repeat(MAX_REQUEST_BYTES)
+        );
+        assert!(parse_request(huge.as_bytes()).is_none());
     }
 
     #[test]

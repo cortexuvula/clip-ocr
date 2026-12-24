@@ -32,6 +32,26 @@ use crate::core::InFlightGuard;
 
 pub const ENDPOINT: &str =
     "https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json";
+pub const BETA_ENDPOINT: &str =
+    "https://github.com/cortexuvula/clip-ocr/releases/latest/download/beta.json";
+
+/// Release channel selected by the user (persisted in `config.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Beta => "beta",
+        }
+    }
+}
 /// Hard cap on the manifest body (unified multi-platform Tauri `latest.json`
 /// with Ed25519 signatures and release notes is ~3–5 KiB today; 32 KiB leaves
 /// ample headroom while bounding memory strictly).
@@ -149,6 +169,74 @@ impl CheckReason {
     }
 }
 
+/// A single dot-separated SemVer 2.0.0 prerelease identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrereleaseIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PrereleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PrereleaseIdent::Numeric(a), PrereleaseIdent::Numeric(b)) => a.cmp(b),
+            (PrereleaseIdent::AlphaNumeric(a), PrereleaseIdent::AlphaNumeric(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower
+            // precedence than non-numeric identifiers.
+            (PrereleaseIdent::Numeric(_), PrereleaseIdent::AlphaNumeric(_)) => Ordering::Less,
+            (PrereleaseIdent::AlphaNumeric(_), PrereleaseIdent::Numeric(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strict SemVer 2.0.0 version (without `+build` metadata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Vec<PrereleaseIdent>,
+}
+
+impl Version {
+    pub fn is_prerelease(&self) -> bool {
+        !self.prerelease.is_empty()
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    // SemVer 2.0.0 §11.3: a normal version has higher precedence
+                    // than a pre-release version of the same X.Y.Z.
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    // SemVer 2.0.0 §11.4: compare identifiers left-to-right;
+                    // fewer identifiers has lower precedence when all preceding match.
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 fn parse_version_component(part: &str) -> Option<u64> {
     if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -159,18 +247,60 @@ fn parse_version_component(part: &str) -> Option<u64> {
     part.parse().ok()
 }
 
-/// Strict `X.Y.Z` (three numeric components without leading `+` or leading
-/// zeros, nothing else). A prerelease suffix (`0.4.0-beta`) or any other shape
-/// does not parse — the manifest contract is exact.
-pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = s.split('.');
-    let x = parse_version_component(parts.next()?)?;
-    let y = parse_version_component(parts.next()?)?;
-    let z = parse_version_component(parts.next()?)?;
+fn parse_prerelease_ident(part: &str) -> Option<PrereleaseIdent> {
+    if part.is_empty()
+        || part.starts_with('-')
+        || part.ends_with('-')
+        || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    if part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        return part.parse::<u64>().ok().map(PrereleaseIdent::Numeric);
+    }
+    Some(PrereleaseIdent::AlphaNumeric(part.to_owned()))
+}
+
+/// Strict SemVer 2.0.0 `X.Y.Z` with optional `-prerelease` identifiers
+/// (rejecting leading zeros on numeric components/prerelease identifiers,
+/// empty segments, trailing `-`/`.`, and `+build` metadata).
+pub fn parse_version(s: &str) -> Option<Version> {
+    if s.is_empty() || s.contains('+') || s.ends_with('-') || s.ends_with('.') {
+        return None;
+    }
+    let (core, pre_opt) = match s.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_version_component(parts.next()?)?;
+    let minor = parse_version_component(parts.next()?)?;
+    let patch = parse_version_component(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
-    Some((x, y, z))
+    let prerelease = match pre_opt {
+        None => Vec::new(),
+        Some(pre) => {
+            if pre.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for ident in pre.split('.') {
+                idents.push(parse_prerelease_ident(ident)?);
+            }
+            idents
+        }
+    };
+    Some(Version {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
 /// `Some(true)` iff `latest` is strictly newer than `current` (both must
@@ -454,10 +584,15 @@ fn sanitize_pub_date(raw: Option<String>) -> Option<String> {
 }
 
 /// Parse and validate the manifest body (both the legacy `{version, notes_url}`
-/// shape and the unified Tauri updater `latest.json` with `notes`, `pub_date`,
-/// and `platforms`). Any deviation — size, JSON shape, version grammar,
-/// `notes_url` tag binding, or non-allowlisted platform URL — fails closed.
-fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, CheckReason> {
+/// shape and the unified Tauri updater `latest.json` / `beta.json` with `notes`,
+/// `pub_date`, and `platforms`). Any deviation — size, JSON shape, version
+/// grammar, channel eligibility, `notes_url` tag binding, or non-allowlisted
+/// platform URL — fails closed.
+fn parse_manifest_for_channel(
+    body: &[u8],
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Result<CheckOutcome, CheckReason> {
     if body.len() > MAX_BODY_BYTES {
         return Err(CheckReason::Unavailable);
     }
@@ -480,7 +615,12 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
         platforms: Option<std::collections::BTreeMap<String, PlatformArtifact>>,
     }
     let manifest: Manifest = serde_json::from_slice(body).map_err(|_| CheckReason::Unavailable)?;
-    if parse_version(&manifest.version).is_none() {
+    let Some(manifest_version) = parse_version(&manifest.version) else {
+        return Err(CheckReason::Unavailable);
+    };
+    // Stable channel strictly ignores/rejects prerelease manifests while still
+    // letting a prerelease client (e.g. 0.9.0-rc.1) upgrade to a stable release.
+    if channel == UpdateChannel::Stable && manifest_version.is_prerelease() {
         return Err(CheckReason::Unavailable);
     }
     // notes_url: bind strictly to the canonical release-tag URL for this exact
@@ -526,45 +666,134 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
     }
 }
 
-/// One complete check: manual redirect handling across allowlisted hosts,
-/// bounded body, overall deadline across hops, typed failure for everything
-/// else. `Retry-After` (429) is surfaced for the backoff override.
-pub fn check_once(
+enum FetchError {
+    NotFound,
+    Other(CheckReason, Option<Duration>),
+}
+
+impl FetchError {
+    fn into_check_err(self) -> (CheckReason, Option<Duration>) {
+        match self {
+            FetchError::NotFound => (CheckReason::Unavailable, None),
+            FetchError::Other(reason, retry_after) => (reason, retry_after),
+        }
+    }
+}
+
+fn fetch_manifest_once(
     transport: &dyn UpdateTransport,
+    start_url: &str,
     current_version: &str,
-) -> Result<CheckOutcome, (CheckReason, Option<Duration>)> {
-    let mut url = ENDPOINT.to_owned();
-    let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
+    channel: UpdateChannel,
+    deadline: Instant,
+) -> Result<CheckOutcome, FetchError> {
+    let mut url = start_url.to_owned();
     for hop in 0..=MAX_REDIRECT_HOPS {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err((CheckReason::Connection, None));
+            return Err(FetchError::Other(CheckReason::Connection, None));
         };
         if remaining.is_zero() {
-            return Err((CheckReason::Connection, None));
+            return Err(FetchError::Other(CheckReason::Connection, None));
         }
         let hop_timeout = REQUEST_TIMEOUT.min(remaining);
         let resp = transport
             .get(&url, hop_timeout, MAX_BODY_BYTES)
-            .map_err(|e| (from_transport(e), None))?;
+            .map_err(|e| FetchError::Other(from_transport(e), None))?;
         match resp.status {
             200 => {
-                return parse_manifest(&resp.body, current_version).map_err(|r| (r, None));
+                return parse_manifest_for_channel(&resp.body, current_version, channel)
+                    .map_err(|r| FetchError::Other(r, None));
             }
             301 | 302 | 303 | 307 | 308 => {
                 if hop == MAX_REDIRECT_HOPS {
-                    return Err((CheckReason::Unavailable, None));
+                    return Err(FetchError::Other(CheckReason::Unavailable, None));
                 }
                 let Some(location) = resp.location else {
-                    return Err((CheckReason::Unavailable, None));
+                    return Err(FetchError::Other(CheckReason::Unavailable, None));
                 };
-                url = validate_redirect(&location).map_err(|r| (r, None))?;
+                url = validate_redirect(&location).map_err(|r| FetchError::Other(r, None))?;
             }
-            429 => return Err((CheckReason::RateLimited, resp.retry_after)),
-            404 | 500..=599 => return Err((CheckReason::Unavailable, None)),
-            _ => return Err((CheckReason::Unavailable, None)),
+            404 => return Err(FetchError::NotFound),
+            429 => {
+                return Err(FetchError::Other(
+                    CheckReason::RateLimited,
+                    resp.retry_after,
+                ))
+            }
+            500..=599 => return Err(FetchError::Other(CheckReason::Unavailable, None)),
+            _ => return Err(FetchError::Other(CheckReason::Unavailable, None)),
         }
     }
-    Err((CheckReason::Unavailable, None))
+    Err(FetchError::Other(CheckReason::Unavailable, None))
+}
+
+fn outcome_version(outcome: &CheckOutcome) -> Option<Version> {
+    match outcome {
+        CheckOutcome::Available(rel) => parse_version(&rel.version),
+        CheckOutcome::UpToDate { latest } => parse_version(latest),
+    }
+}
+
+fn pick_higher_outcome(beta: CheckOutcome, stable: CheckOutcome) -> CheckOutcome {
+    match (outcome_version(&beta), outcome_version(&stable)) {
+        (Some(vb), Some(vs)) if vb > vs => beta,
+        (Some(_), Some(_)) => stable,
+        (Some(_), None) => beta,
+        (None, _) => stable,
+    }
+}
+
+/// One complete check for the given channel: manual redirect handling across
+/// allowlisted hosts, bounded body, overall deadline across hops, typed
+/// failure for everything else. `Retry-After` (429) is surfaced for the
+/// backoff override.
+///
+/// - `Stable`: checks `ENDPOINT` (`latest.json`) and rejects prereleases.
+/// - `Beta`: checks `BETA_ENDPOINT` (`beta.json`); falls back to `ENDPOINT`
+///   (`latest.json`) on 404, and when `beta.json` succeeds also consults
+///   `latest.json` so the highest eligible version always wins.
+pub fn check_once_for_channel(
+    transport: &dyn UpdateTransport,
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Result<CheckOutcome, (CheckReason, Option<Duration>)> {
+    let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
+    match channel {
+        UpdateChannel::Stable => {
+            fetch_manifest_once(transport, ENDPOINT, current_version, channel, deadline)
+                .map_err(FetchError::into_check_err)
+        }
+        UpdateChannel::Beta => {
+            match fetch_manifest_once(transport, BETA_ENDPOINT, current_version, channel, deadline)
+            {
+                Err(FetchError::NotFound) => {
+                    fetch_manifest_once(transport, ENDPOINT, current_version, channel, deadline)
+                        .map_err(FetchError::into_check_err)
+                }
+                Err(FetchError::Other(reason, retry_after)) => Err((reason, retry_after)),
+                Ok(beta_outcome) => {
+                    match fetch_manifest_once(
+                        transport,
+                        ENDPOINT,
+                        current_version,
+                        channel,
+                        deadline,
+                    ) {
+                        Ok(stable_outcome) => Ok(pick_higher_outcome(beta_outcome, stable_outcome)),
+                        Err(_) => Ok(beta_outcome),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One complete check on the default (`Stable`) channel.
+pub fn check_once(
+    transport: &dyn UpdateTransport,
+    current_version: &str,
+) -> Result<CheckOutcome, (CheckReason, Option<Duration>)> {
+    check_once_for_channel(transport, current_version, UpdateChannel::Stable)
 }
 
 fn from_transport(e: TransportError) -> CheckReason {
@@ -714,8 +943,11 @@ impl UpdateStatus {
 pub struct UpdateSnapshot {
     pub seq: u64,
     pub enabled: bool,
+    pub channel: UpdateChannel,
     pub status: UpdateStatus,
     pub available: Option<AvailableRelease>,
+    pub skipped_version: Option<String>,
+    pub is_skipped: bool,
     pub last_checked_iso: Option<String>,
     pub pending_manual: bool,
     pub can_install: bool,
@@ -735,14 +967,17 @@ pub enum ManualRequestOutcome {
     Busy,
 }
 
-/// Strictly local cadence timestamps persisted across restarts. Contains ONLY
-/// local Unix epoch seconds — never server-issued tokens or ETags — preserving
-/// the zero-install-id privacy contract.
+/// Strictly local cadence timestamps and user-muted version persisted across
+/// restarts. Contains ONLY local Unix epoch seconds and an optional user-chosen
+/// skipped version — never server-issued tokens or ETags — preserving the
+/// zero-install-id privacy contract.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct PersistedCadence {
     last_success_epoch: Option<u64>,
     backoff_until_epoch: Option<u64>,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
 }
 
 const MAX_CADENCE_FILE_BYTES: u64 = 4096;
@@ -835,11 +1070,14 @@ struct DownloadCancelHandle {
 struct ManagerInner {
     seq: u64,
     enabled: bool,
+    channel: UpdateChannel,
     status: UpdateStatus,
     available: Option<AvailableRelease>,
+    skipped_version: Option<String>,
     last_success: Option<String>,
     last_success_iso: Option<String>,
     last_success_epoch: Option<u64>,
+    backoff_until_epoch: Option<u64>,
     cadence: Cadence,
     /// Earliest instant an automatic check may run based on persisted local
     /// cadence timestamps; cleared once any check finishes in this process.
@@ -857,6 +1095,14 @@ struct ManagerInner {
 impl ManagerInner {
     fn bump_seq(&mut self) {
         self.seq = self.seq.saturating_add(1);
+    }
+
+    fn persisted_state(&self) -> PersistedCadence {
+        PersistedCadence {
+            last_success_epoch: self.last_success_epoch,
+            backoff_until_epoch: self.backoff_until_epoch,
+            skipped_version: self.skipped_version.clone(),
+        }
     }
 }
 
@@ -893,15 +1139,18 @@ impl UpdateManager {
             inner: Arc::new(Mutex::new(ManagerInner {
                 seq: 1,
                 enabled,
+                channel: UpdateChannel::Stable,
                 status: if enabled {
                     UpdateStatus::NotChecked
                 } else {
                     UpdateStatus::Off
                 },
                 available: None,
+                skipped_version: None,
                 last_success: None,
                 last_success_iso: None,
                 last_success_epoch: None,
+                backoff_until_epoch: None,
                 cadence: Cadence {
                     launch: Instant::now(),
                     last_attempt: None,
@@ -933,6 +1182,98 @@ impl UpdateManager {
         self.load_state_at(path, now_sys, now_inst)
     }
 
+    /// Configure the initial release channel before starting checks.
+    pub fn with_channel(self, channel: UpdateChannel) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.channel = channel;
+        }
+        self
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).channel
+    }
+
+    /// Update the active release channel. When the channel changes and no
+    /// download or install is currently in flight, stale check state and
+    /// cadence throttle are cleared so the user can check the new channel
+    /// immediately.
+    pub fn set_channel(&self, channel: UpdateChannel) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.channel == channel {
+            return;
+        }
+        inner.channel = channel;
+        if !matches!(
+            inner.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        ) {
+            inner.available = None;
+            inner.status = if inner.enabled {
+                UpdateStatus::NotChecked
+            } else {
+                UpdateStatus::Off
+            };
+            inner.last_started = None;
+            inner.persisted_not_before = None;
+            inner.cadence.last_success = None;
+            inner.cadence.last_attempt = None;
+            inner.cadence.failures = 0;
+            inner.cadence.retry_after_override = None;
+        }
+        inner.bump_seq();
+    }
+
+    pub fn skipped_version(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .skipped_version
+            .clone()
+    }
+
+    /// Persist a user-muted version in `update-cadence.toml` so passive update
+    /// banners/notifications stay quiet until a newer version is published.
+    /// Returns `false` if `version` is not a valid SemVer string.
+    pub fn skip_version(&self, version: &str) -> bool {
+        if parse_version(version).is_none() {
+            return false;
+        }
+        let to_persist = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.skipped_version = Some(version.to_owned());
+            inner.bump_seq();
+            inner
+                .state_path
+                .clone()
+                .map(|p| (p, inner.persisted_state()))
+        };
+        if let Some((path, persisted)) = to_persist {
+            save_persisted_cadence(&path, &persisted);
+        }
+        true
+    }
+
+    /// Clear any persisted skipped version and update `update-cadence.toml`.
+    pub fn clear_skipped_version(&self) {
+        let to_persist = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.skipped_version.is_none() {
+                return;
+            }
+            inner.skipped_version = None;
+            inner.bump_seq();
+            inner
+                .state_path
+                .clone()
+                .map(|p| (p, inner.persisted_state()))
+        };
+        if let Some((path, persisted)) = to_persist {
+            save_persisted_cadence(&path, &persisted);
+        }
+    }
+
     fn load_state_at(self, path: PathBuf, now_sys: SystemTime, now_inst: Instant) -> Self {
         let loaded = load_persisted_cadence(&path);
         {
@@ -953,6 +1294,10 @@ impl UpdateManager {
                     }
                 }
                 inner.persisted_not_before = persisted_not_before(&persisted, now_epoch, now_inst);
+                inner.backoff_until_epoch = persisted.backoff_until_epoch;
+                inner.skipped_version = persisted
+                    .skipped_version
+                    .filter(|v| parse_version(v).is_some());
             }
         }
         self
@@ -1231,11 +1576,19 @@ impl UpdateManager {
                 .is_none_or(|a| a.has_platform_artifact);
         let can_cancel = matches!(inner.status, UpdateStatus::Downloading { .. })
             && inner.download_cancel.is_some();
+        let is_skipped = inner
+            .available
+            .as_ref()
+            .zip(inner.skipped_version.as_ref())
+            .is_some_and(|(avail, skipped)| avail.version == *skipped);
         UpdateSnapshot {
             seq: inner.seq,
             enabled: inner.enabled,
+            channel: inner.channel,
             status: inner.status.clone(),
             available: inner.available.clone(),
+            skipped_version: inner.skipped_version.clone(),
+            is_skipped,
             last_checked_iso: inner.last_success_iso.clone(),
             pending_manual: inner.pending_manual,
             can_install,
@@ -1328,6 +1681,7 @@ impl UpdateManager {
         let Some(guard) = InFlightGuard::acquire(&self.check_flag) else {
             return None; // one check in flight
         };
+        let channel = inner.channel;
         inner.pending_manual = false;
         inner.last_started = Some(now);
         inner.status = UpdateStatus::Checking;
@@ -1335,6 +1689,7 @@ impl UpdateManager {
         Some(CheckLease {
             inner: self.inner.clone(),
             manual,
+            channel,
             completed: AtomicBool::new(false),
             _guard: guard,
         })
@@ -1345,77 +1700,89 @@ impl UpdateManager {
     /// Background check failures preserve any already-known `Available` release
     /// so transient offline blips do not discard a pending update notice.
     pub fn run_check(&self, lease: &CheckLease, now_utc: SystemTime) {
-        let result = check_once(self.transport.as_ref(), self.current_version);
+        let result =
+            check_once_for_channel(self.transport.as_ref(), self.current_version, lease.channel);
         let now_epoch = now_utc
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let to_persist = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let attempt = Instant::now();
-            inner.persisted_not_before = None;
-            // Draw a fresh single jitter value for the NEXT cadence window.
-            inner.cadence.jitter = current_jitter();
-            let persisted = match result {
-                Ok(CheckOutcome::UpToDate { latest }) => {
-                    inner.status = UpdateStatus::UpToDate { latest };
-                    inner.available = None;
-                    inner.last_success = Some(format_utc(now_utc));
-                    inner.last_success_iso = Some(format_utc_iso(now_utc));
-                    inner.last_success_epoch = Some(now_epoch);
-                    inner.cadence.last_success = Some(attempt);
-                    inner.cadence.last_attempt = Some(attempt);
-                    inner.cadence.failures = 0;
-                    inner.cadence.retry_after_override = None;
-                    PersistedCadence {
-                        last_success_epoch: Some(now_epoch),
-                        backoff_until_epoch: None,
-                    }
+        let to_persist =
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.channel != lease.channel {
+                    // User switched channels while this check was in flight; ignore
+                    // stale results from the previous channel.
+                    lease.completed.store(true, Ordering::SeqCst);
+                    return;
                 }
-                Ok(CheckOutcome::Available(release)) => {
-                    inner.status = UpdateStatus::Available {
-                        latest: release.version.clone(),
-                    };
-                    inner.available = Some(*release);
-                    inner.last_success = Some(format_utc(now_utc));
-                    inner.last_success_iso = Some(format_utc_iso(now_utc));
-                    inner.last_success_epoch = Some(now_epoch);
-                    inner.cadence.last_success = Some(attempt);
-                    inner.cadence.last_attempt = Some(attempt);
-                    inner.cadence.failures = 0;
-                    inner.cadence.retry_after_override = None;
-                    PersistedCadence {
-                        last_success_epoch: Some(now_epoch),
-                        backoff_until_epoch: None,
+                let attempt = Instant::now();
+                inner.persisted_not_before = None;
+                // Draw a fresh single jitter value for the NEXT cadence window.
+                inner.cadence.jitter = current_jitter();
+                match result {
+                    Ok(CheckOutcome::UpToDate { latest }) => {
+                        inner.status = UpdateStatus::UpToDate { latest };
+                        inner.available = None;
+                        if inner.skipped_version.as_deref().is_some_and(|skipped| {
+                            is_newer(skipped, self.current_version) != Some(true)
+                        }) {
+                            inner.skipped_version = None;
+                        }
+                        inner.last_success = Some(format_utc(now_utc));
+                        inner.last_success_iso = Some(format_utc_iso(now_utc));
+                        inner.last_success_epoch = Some(now_epoch);
+                        inner.backoff_until_epoch = None;
+                        inner.cadence.last_success = Some(attempt);
+                        inner.cadence.last_attempt = Some(attempt);
+                        inner.cadence.failures = 0;
+                        inner.cadence.retry_after_override = None;
                     }
-                }
-                Err((reason, retry_after)) => {
-                    if !lease.manual {
-                        if let Some(avail) = &inner.available {
-                            inner.status = UpdateStatus::Available {
-                                latest: avail.version.clone(),
-                            };
+                    Ok(CheckOutcome::Available(release)) => {
+                        // Auto-clear skipped_version when a strictly newer release
+                        // arrives so users are never muted forever.
+                        if inner.skipped_version.as_deref().is_some_and(|skipped| {
+                            is_newer(&release.version, skipped) != Some(false)
+                        }) {
+                            inner.skipped_version = None;
+                        }
+                        inner.status = UpdateStatus::Available {
+                            latest: release.version.clone(),
+                        };
+                        inner.available = Some(*release);
+                        inner.last_success = Some(format_utc(now_utc));
+                        inner.last_success_iso = Some(format_utc_iso(now_utc));
+                        inner.last_success_epoch = Some(now_epoch);
+                        inner.backoff_until_epoch = None;
+                        inner.cadence.last_success = Some(attempt);
+                        inner.cadence.last_attempt = Some(attempt);
+                        inner.cadence.failures = 0;
+                        inner.cadence.retry_after_override = None;
+                    }
+                    Err((reason, retry_after)) => {
+                        if !lease.manual {
+                            if let Some(avail) = &inner.available {
+                                inner.status = UpdateStatus::Available {
+                                    latest: avail.version.clone(),
+                                };
+                            } else {
+                                inner.status = UpdateStatus::Failed { reason };
+                            }
                         } else {
                             inner.status = UpdateStatus::Failed { reason };
                         }
-                    } else {
-                        inner.status = UpdateStatus::Failed { reason };
-                    }
-                    inner.cadence.last_attempt = Some(attempt);
-                    inner.cadence.failures = inner.cadence.failures.saturating_add(1);
-                    inner.cadence.retry_after_override =
-                        retry_after.filter(|ra| *ra > Duration::ZERO);
-                    let backoff_secs = inner.cadence.effective_backoff().as_secs();
-                    PersistedCadence {
-                        last_success_epoch: inner.last_success_epoch,
-                        backoff_until_epoch: Some(now_epoch.saturating_add(backoff_secs)),
+                        inner.cadence.last_attempt = Some(attempt);
+                        inner.cadence.failures = inner.cadence.failures.saturating_add(1);
+                        inner.cadence.retry_after_override =
+                            retry_after.filter(|ra| *ra > Duration::ZERO);
+                        let backoff_secs = inner.cadence.effective_backoff().as_secs();
+                        inner.backoff_until_epoch = Some(now_epoch.saturating_add(backoff_secs));
                     }
                 }
+                let persisted = inner.persisted_state();
+                inner.bump_seq();
+                lease.completed.store(true, Ordering::SeqCst);
+                inner.state_path.clone().map(|p| (p, persisted))
             };
-            inner.bump_seq();
-            lease.completed.store(true, Ordering::SeqCst);
-            inner.state_path.clone().map(|p| (p, persisted))
-        };
         if let Some((path, persisted)) = to_persist {
             save_persisted_cadence(&path, &persisted);
         }
@@ -1488,6 +1855,7 @@ fn is_readonly_mount(_dir: &Path) -> bool {
 pub struct CheckLease {
     inner: Arc<Mutex<ManagerInner>>,
     manual: bool,
+    channel: UpdateChannel,
     completed: AtomicBool,
     _guard: InFlightGuard,
 }
@@ -1496,7 +1864,7 @@ impl Drop for CheckLease {
     fn drop(&mut self) {
         if !self.completed.load(Ordering::SeqCst) {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.status == UpdateStatus::Checking {
+            if inner.channel == self.channel && inner.status == UpdateStatus::Checking {
                 let attempt = Instant::now();
                 if !self.manual {
                     if let Some(avail) = &inner.available {
@@ -1918,20 +2286,100 @@ mod tests {
     }
 
     #[test]
-    fn version_prerelease_suffix_and_unparseable_rejected() {
-        assert_eq!(parse_version("0.4.0-beta"), None);
-        assert_eq!(parse_version("v0.4.0"), None);
-        assert_eq!(parse_version("0.4"), None);
-        assert_eq!(parse_version("0.4.0.1"), None);
-        assert_eq!(parse_version(""), None);
-        assert_eq!(parse_version("+0.+7.+0"), None);
-        assert_eq!(parse_version("00.07.00"), None);
-        assert_eq!(parse_version("0.07.0"), None);
-        assert_eq!(parse_version("0.7.00"), None);
-        assert_eq!(is_newer("0.4.0-beta", CURRENT), None);
-        assert_eq!(is_newer("banana", CURRENT), None);
-        assert_eq!(parse_version("0.4.0"), Some((0, 4, 0)));
-        assert_eq!(parse_version("0.0.0"), Some((0, 0, 0)));
+    fn version_prerelease_parsing_precedence_and_rejections() {
+        // SemVer 2.0.0 §11 full precedence chain.
+        let ordered = [
+            "0.9.0-alpha",
+            "0.9.0-alpha.1",
+            "0.9.0-alpha.beta",
+            "0.9.0-beta",
+            "0.9.0-beta.1",
+            "0.9.0-beta.2",
+            "0.9.0-beta.11",
+            "0.9.0-rc.1",
+            "0.9.0",
+            "0.9.1-alpha.1",
+            "0.9.1",
+        ];
+        for pair in ordered.windows(2) {
+            let lo =
+                parse_version(pair[0]).unwrap_or_else(|| panic!("failed to parse {}", pair[0]));
+            let hi =
+                parse_version(pair[1]).unwrap_or_else(|| panic!("failed to parse {}", pair[1]));
+            assert!(lo < hi, "expected {} < {}", pair[0], pair[1]);
+            assert_eq!(is_newer(pair[1], pair[0]), Some(true));
+            assert_eq!(is_newer(pair[0], pair[1]), Some(false));
+        }
+
+        // Valid edge cases: numeric 0 and alphanumeric identifier with leading zero.
+        let v_zero = parse_version("0.9.0-0").unwrap();
+        assert_eq!(v_zero.prerelease, vec![PrereleaseIdent::Numeric(0)]);
+        assert!(v_zero.is_prerelease());
+        let v_alnum = parse_version("0.9.0-01a").unwrap();
+        assert_eq!(
+            v_alnum.prerelease,
+            vec![PrereleaseIdent::AlphaNumeric("01a".into())]
+        );
+        // Numeric prerelease identifier always has lower precedence than alphanumeric.
+        assert!(v_zero < v_alnum);
+
+        // Hyphenated prerelease identifier is valid, stable has empty prerelease.
+        let v_hyph = parse_version("0.9.0-beta-1.2").unwrap();
+        assert_eq!(
+            v_hyph.prerelease,
+            vec![
+                PrereleaseIdent::AlphaNumeric("beta-1".into()),
+                PrereleaseIdent::Numeric(2),
+            ]
+        );
+        let v_stable = parse_version("0.4.0").unwrap();
+        assert_eq!(
+            v_stable,
+            Version {
+                major: 0,
+                minor: 4,
+                patch: 0,
+                prerelease: Vec::new(),
+            }
+        );
+        assert!(!v_stable.is_prerelease());
+        assert_eq!(
+            parse_version("0.0.0"),
+            Some(Version {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                prerelease: Vec::new(),
+            })
+        );
+
+        // Invalid shapes must all be rejected.
+        for bad in [
+            "v0.4.0",
+            "0.4",
+            "0.4.0.1",
+            "",
+            "+0.+7.+0",
+            "00.07.00",
+            "0.07.0",
+            "0.7.00",
+            "0.9.0-01",
+            "0.9.0-beta.01",
+            "0.9.0-",
+            "0.9.0-alpha-",
+            "0.9.0--alpha",
+            "0.9.0-alpha.",
+            "0.9.0-.alpha",
+            "0.9.0-alpha..1",
+            "0.9.0.",
+            "0.9.0+build.1",
+            "0.9.0-rc.1+build",
+            "0.9.0-beta_1",
+            "banana",
+        ] {
+            assert_eq!(parse_version(bad), None, "expected {bad:?} to be rejected");
+            assert_eq!(is_newer(bad, CURRENT), None, "expected {bad:?} to fail");
+        }
     }
 
     #[test]
@@ -2046,7 +2494,14 @@ mod tests {
 
     #[test]
     fn unparseable_current_version_fails_closed_not_uptodate() {
-        for current in ["0.4.5-rc.1", "0.4.5-beta.1", "v0.4.5", "not-a-version", ""] {
+        for current in [
+            "0.4.5-01",
+            "0.4.5-",
+            "0.4.5+build",
+            "v0.4.5",
+            "not-a-version",
+            "",
+        ] {
             let t = FakeTransport::new(vec![resp(200, ok_version("0.5.0"))]);
             assert_eq!(
                 check_once(t.as_ref(), current),
@@ -2054,6 +2509,323 @@ mod tests {
                 "unparseable current version {current:?} must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn prerelease_client_upgrades_seamlessly_to_final_stable_on_stable_channel() {
+        // Running 0.9.0-rc.1 on Stable receives 0.9.0 as Available.
+        let t_upgrade = FakeTransport::new(vec![resp(200, ok_version("0.9.0"))]);
+        match check_once_for_channel(t_upgrade.as_ref(), "0.9.0-rc.1", UpdateChannel::Stable) {
+            Ok(CheckOutcome::Available(rel)) => {
+                assert_eq!(rel.version, "0.9.0");
+                assert_eq!(rel.notes_url, notes_for("0.9.0"));
+            }
+            other => panic!("expected Available(0.9.0), got {other:?}"),
+        }
+
+        // Running 0.9.0-rc.1 on Stable when latest stable is older (0.8.0) -> UpToDate.
+        let t_older = FakeTransport::new(vec![resp(200, ok_version("0.8.0"))]);
+        assert_eq!(
+            check_once_for_channel(t_older.as_ref(), "0.9.0-rc.1", UpdateChannel::Stable),
+            Ok(CheckOutcome::UpToDate {
+                latest: "0.8.0".into()
+            })
+        );
+    }
+
+    #[test]
+    fn beta_channel_checks_beta_endpoint_falls_back_on_404_and_picks_highest() {
+        struct RecordingTransport {
+            urls: Mutex<Vec<String>>,
+            script: Mutex<std::collections::VecDeque<Result<HttpResponse, TransportError>>>,
+        }
+        impl RecordingTransport {
+            fn new(script: Vec<Result<HttpResponse, TransportError>>) -> Arc<Self> {
+                Arc::new(Self {
+                    urls: Mutex::new(Vec::new()),
+                    script: Mutex::new(script.into()),
+                })
+            }
+            fn recorded_urls(&self) -> Vec<String> {
+                self.urls.lock().unwrap().clone()
+            }
+        }
+        impl UpdateTransport for RecordingTransport {
+            fn get(
+                &self,
+                url: &str,
+                _timeout: Duration,
+                _max_body: usize,
+            ) -> Result<HttpResponse, TransportError> {
+                self.urls.lock().unwrap().push(url.to_owned());
+                self.script
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Err(TransportError::Connection))
+            }
+        }
+
+        // 1. Beta channel receives newer prerelease when beta.json > latest.json.
+        let t1 = RecordingTransport::new(vec![
+            resp(200, ok_version("0.9.0-rc.2")),
+            resp(200, ok_version("0.8.0")),
+        ]);
+        match check_once_for_channel(t1.as_ref(), "0.9.0-rc.1", UpdateChannel::Beta) {
+            Ok(CheckOutcome::Available(rel)) => {
+                assert_eq!(rel.version, "0.9.0-rc.2");
+                assert_eq!(rel.notes_url, notes_for("0.9.0-rc.2"));
+            }
+            other => panic!("expected Available(0.9.0-rc.2), got {other:?}"),
+        }
+        assert_eq!(t1.recorded_urls(), vec![BETA_ENDPOINT, ENDPOINT]);
+
+        // 2. Beta channel picks final stable 0.9.0 when latest.json > beta.json.
+        let t2 = RecordingTransport::new(vec![
+            resp(200, ok_version("0.9.0-rc.2")),
+            resp(200, ok_version("0.9.0")),
+        ]);
+        match check_once_for_channel(t2.as_ref(), "0.9.0-rc.1", UpdateChannel::Beta) {
+            Ok(CheckOutcome::Available(rel)) => assert_eq!(rel.version, "0.9.0"),
+            other => panic!("expected Available(0.9.0), got {other:?}"),
+        }
+        assert_eq!(t2.recorded_urls(), vec![BETA_ENDPOINT, ENDPOINT]);
+
+        // 3. Beta channel falls back to latest.json when beta.json returns 404.
+        let t3 =
+            RecordingTransport::new(vec![resp(404, Vec::new()), resp(200, ok_version("0.9.0"))]);
+        match check_once_for_channel(t3.as_ref(), "0.8.0", UpdateChannel::Beta) {
+            Ok(CheckOutcome::Available(rel)) => assert_eq!(rel.version, "0.9.0"),
+            other => panic!("expected fallback Available(0.9.0), got {other:?}"),
+        }
+        assert_eq!(t3.recorded_urls(), vec![BETA_ENDPOINT, ENDPOINT]);
+
+        // 4. Beta channel still succeeds with beta.json if latest.json returns 404.
+        let t4 = RecordingTransport::new(vec![
+            resp(200, ok_version("0.9.0-beta.1")),
+            resp(404, Vec::new()),
+        ]);
+        match check_once_for_channel(t4.as_ref(), "0.8.0", UpdateChannel::Beta) {
+            Ok(CheckOutcome::Available(rel)) => assert_eq!(rel.version, "0.9.0-beta.1"),
+            other => panic!("expected Available(0.9.0-beta.1), got {other:?}"),
+        }
+
+        // 5. Non-404 error on beta.json (e.g. Offline) fails closed without fallback.
+        let t5 = RecordingTransport::new(vec![Err(TransportError::Offline)]);
+        assert_eq!(
+            check_once_for_channel(t5.as_ref(), "0.8.0", UpdateChannel::Beta),
+            Err((CheckReason::Offline, None))
+        );
+        assert_eq!(t5.recorded_urls(), vec![BETA_ENDPOINT]);
+
+        // 6. Both beta.json and latest.json returning 404 fails closed as Unavailable.
+        let t6 = RecordingTransport::new(vec![resp(404, Vec::new()), resp(404, Vec::new())]);
+        assert_eq!(
+            check_once_for_channel(t6.as_ref(), "0.8.0", UpdateChannel::Beta),
+            Err((CheckReason::Unavailable, None))
+        );
+        assert_eq!(t6.recorded_urls(), vec![BETA_ENDPOINT, ENDPOINT]);
+
+        // 7. Prerelease manifest with platform download URL passes strict URL validator.
+        let beta_unified = br#"{
+            "version": "0.9.0-rc.1",
+            "notes": "Beta candidate",
+            "notes_url": "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.9.0-rc.1",
+            "pub_date": "2026-12-24T12:00:00Z",
+            "platforms": {
+                "darwin-aarch64": {
+                    "signature": "dW50cnVzdGVk",
+                    "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.9.0-rc.1/ClipOCR_universal.app.tar.gz"
+                }
+            }
+        }"#;
+        let t7 = RecordingTransport::new(vec![
+            resp(200, beta_unified.to_vec()),
+            resp(404, Vec::new()),
+        ]);
+        match check_once_for_channel(t7.as_ref(), "0.8.0", UpdateChannel::Beta) {
+            Ok(CheckOutcome::Available(rel)) => {
+                assert_eq!(rel.version, "0.9.0-rc.1");
+                assert!(rel.raw_manifest.is_some());
+            }
+            other => panic!("expected Available(0.9.0-rc.1), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_channel_serde_roundtrip_and_manager_channel_switch() {
+        assert_eq!(UpdateChannel::default(), UpdateChannel::Stable);
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Stable).unwrap(),
+            "\"stable\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Beta).unwrap(),
+            "\"beta\""
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"beta\"").unwrap(),
+            UpdateChannel::Beta
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"stable\"").unwrap(),
+            UpdateChannel::Stable
+        );
+
+        let t = FakeTransport::new(vec![
+            resp(200, ok_version("0.5.0")),
+            resp(200, ok_version("0.6.0-beta.1")),
+            resp(404, Vec::new()),
+        ]);
+        let m = UpdateManager::with_version(t, true, CURRENT);
+        assert_eq!(m.channel(), UpdateChannel::Stable);
+        assert_eq!(m.snapshot().channel, UpdateChannel::Stable);
+
+        // Discover 0.5.0 on Stable.
+        m.request_manual();
+        let lease1 = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&lease1, SystemTime::UNIX_EPOCH);
+        drop(lease1);
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+
+        // Switching to Beta clears stale Available status and resets throttle.
+        let seq_before = m.snapshot().seq;
+        m.set_channel(UpdateChannel::Beta);
+        let snap = m.snapshot();
+        assert_eq!(snap.channel, UpdateChannel::Beta);
+        assert_eq!(snap.status, UpdateStatus::NotChecked);
+        assert!(snap.available.is_none());
+        assert!(snap.seq > seq_before);
+
+        // No-op set_channel does not bump seq.
+        m.set_channel(UpdateChannel::Beta);
+        assert_eq!(m.snapshot().seq, snap.seq);
+
+        // Immediate manual check on Beta is NOT throttled by the prior Stable check.
+        assert_eq!(
+            m.request_manual_checked(Instant::now(), false),
+            ManualRequestOutcome::Queued
+        );
+        let lease2 = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&lease2, SystemTime::UNIX_EPOCH);
+        drop(lease2);
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.6.0-beta.1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn skipped_version_persists_mutes_matching_and_auto_clears_on_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("update-cadence.toml");
+        let check_epoch = 1_786_665_600u64;
+        let check_time = UNIX_EPOCH + Duration::from_secs(check_epoch);
+
+        // 1. Discover 0.5.0 and skip it.
+        let t1 = FakeTransport::new(vec![resp(200, ok_version("0.5.0"))]);
+        let m1 = UpdateManager::with_version(t1, true, CURRENT).with_state_path(state_path.clone());
+        m1.request_manual();
+        let lease1 = m1
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m1.run_check(&lease1, check_time);
+        drop(lease1);
+
+        let snap_before = m1.snapshot();
+        assert!(!snap_before.is_skipped);
+        assert_eq!(snap_before.skipped_version, None);
+
+        // Invalid versions are rejected without mutating state.
+        assert!(!m1.skip_version("not-a-version"));
+        assert!(!m1.skip_version("0.5.0-01"));
+        assert_eq!(m1.snapshot().seq, snap_before.seq);
+
+        // Valid skip persists to update-cadence.toml and marks is_skipped=true.
+        assert!(m1.skip_version("0.5.0"));
+        let snap_skipped = m1.snapshot();
+        assert!(snap_skipped.seq > snap_before.seq);
+        assert_eq!(snap_skipped.skipped_version.as_deref(), Some("0.5.0"));
+        assert!(snap_skipped.is_skipped);
+
+        let raw_toml = std::fs::read_to_string(&state_path).unwrap();
+        assert!(raw_toml.contains("skipped_version = \"0.5.0\""));
+        assert!(raw_toml.contains(&check_epoch.to_string()));
+
+        // 2. Restart preserves skipped_version, and re-checking 0.5.0 stays skipped.
+        let t2 = FakeTransport::new(vec![
+            resp(200, ok_version("0.5.0")),
+            resp(200, ok_version("0.6.0")),
+        ]);
+        let m2 = UpdateManager::with_version(t2, true, CURRENT).load_state_at(
+            state_path.clone(),
+            UNIX_EPOCH + Duration::from_secs(check_epoch + 3600),
+            Instant::now(),
+        );
+        assert_eq!(m2.skipped_version().as_deref(), Some("0.5.0"));
+        assert!(!m2.snapshot().is_skipped); // no available yet
+
+        m2.request_manual();
+        let lease2 = m2
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m2.run_check(
+            &lease2,
+            UNIX_EPOCH + Duration::from_secs(check_epoch + 3600),
+        );
+        drop(lease2);
+        let snap_same = m2.snapshot();
+        assert_eq!(snap_same.skipped_version.as_deref(), Some("0.5.0"));
+        assert!(snap_same.is_skipped);
+
+        // 3. When a strictly newer version (0.6.0 > 0.5.0) arrives, skipped_version auto-clears.
+        let after_window = Instant::now() + MANUAL_REQUEST_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            m2.request_manual_checked(after_window, false),
+            ManualRequestOutcome::Queued
+        );
+        let lease3 = m2
+            .tick_with_jitter(after_window, Duration::ZERO, false)
+            .unwrap();
+        m2.run_check(
+            &lease3,
+            UNIX_EPOCH + Duration::from_secs(check_epoch + 7200),
+        );
+        drop(lease3);
+        let snap_newer = m2.snapshot();
+        assert_eq!(snap_newer.skipped_version, None);
+        assert!(!snap_newer.is_skipped);
+        assert_eq!(
+            snap_newer.status,
+            UpdateStatus::Available {
+                latest: "0.6.0".into()
+            }
+        );
+        let raw_after = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!raw_after.contains("skipped_version"));
+
+        // 4. Explicit clear_skipped_version clears persisted state and bumps seq.
+        assert!(m2.skip_version("0.6.0"));
+        assert!(m2.snapshot().is_skipped);
+        let seq_s = m2.snapshot().seq;
+        m2.clear_skipped_version();
+        assert!(m2.snapshot().seq > seq_s);
+        assert_eq!(m2.skipped_version(), None);
+        assert!(!m2.snapshot().is_skipped);
+        assert!(!std::fs::read_to_string(&state_path)
+            .unwrap()
+            .contains("skipped_version"));
     }
 
     // ---- request discipline ----

@@ -11,8 +11,26 @@
 <main id="settings" hidden>
   <header class="page-header">
     <h1 id="settings-heading" tabindex="-1">ClipOCR <small id="version"></small></h1>
-    <p class="subtitle">Screen text → clipboard. On-device OCR, no history.</p>
+    <p class="subtitle">Screen text → clipboard. Private, on-device OCR.</p>
   </header>
+
+  <section id="onboarding-banner" class="onboarding-banner" aria-labelledby="onboarding-title" hidden>
+    <div class="banner-header">
+      <h2 id="onboarding-title">Welcome to ClipOCR</h2>
+    </div>
+    <p id="onboarding-summary" class="banner-body"></p>
+    <p id="onboarding-hotkey-note" class="banner-meta" hidden></p>
+    <div id="onboarding-wayland-wrap" class="code-copy-row" hidden>
+      <code id="onboarding-wayland-cmd">clipocr --capture-ocr</code>
+      <button type="button" id="onboarding-wayland-copy">Copy command</button>
+    </div>
+    <ul id="onboarding-prereqs" class="prereq-list" hidden></ul>
+    <div id="onboarding-actions" class="banner-actions">
+      <button type="button" id="onboarding-screen-recording" hidden>Open Screen Recording Settings</button>
+      <button type="button" id="onboarding-win-lang" hidden>Open Windows Language Settings</button>
+      <button type="button" id="onboarding-dismiss" class="btn-primary" hidden>Got it</button>
+    </div>
+  </section>
 
   <section id="update-banner" class="update-banner" aria-labelledby="update-banner-title" hidden>
     <div class="update-banner-header">
@@ -26,6 +44,7 @@
     <p id="update-banner-fallback" class="update-fallback-note" hidden></p>
     <div class="update-actions">
       <button type="button" id="update-banner-install" class="btn-primary" hidden>Install update &amp; restart…</button>
+      <button type="button" id="update-banner-skip" hidden>Skip version</button>
       <button type="button" id="update-banner-review" hidden>Release notes (opens in browser)</button>
     </div>
   </section>
@@ -45,6 +64,62 @@
           <span class="hint" id="hotkey-hint">Press Record to capture a key combo, Backspace while recording to reset, or leave blank for default.</span>
         </div>
 
+        <div id="wayland-hotkey-guide" class="callout-info" hidden>
+          <p class="callout-title">Wayland session detected — bind in your compositor</p>
+          <p class="callout-body">Global X11 shortcuts cannot fire while native Wayland apps have focus. Bind this command in Hyprland, Sway, GNOME, or KDE:</p>
+          <div class="code-copy-row">
+            <code id="wayland-bind-cmd">clipocr --capture-ocr</code>
+            <button type="button" id="wayland-copy-cmd">Copy command</button>
+          </div>
+          <span id="wayland-copy-status" class="hint" role="status" aria-live="polite"></span>
+        </div>
+
+        <details id="additional-shortcuts" class="disclosure-card">
+          <summary>Additional shortcuts (optional)</summary>
+          <div class="disclosure-content">
+            <div class="field">
+              <label for="hotkey-alt-lines">Capture with opposite line-break mode</label>
+              <div class="hotkey-row">
+                <input id="hotkey-alt-lines" autocomplete="off" placeholder="Not set" aria-describedby="hotkey-alt-lines-preview">
+                <button type="button" id="hotkey-alt-lines-record" aria-pressed="false">Record</button>
+                <button type="button" id="hotkey-alt-lines-clear">Clear</button>
+              </div>
+              <span class="hint preview-hint" id="hotkey-alt-lines-preview"></span>
+            </div>
+
+            <div class="field">
+              <label for="hotkey-append">Capture &amp; append to clipboard</label>
+              <div class="hotkey-row">
+                <input id="hotkey-append" autocomplete="off" placeholder="Not set" aria-describedby="hotkey-append-preview">
+                <button type="button" id="hotkey-append-record" aria-pressed="false">Record</button>
+                <button type="button" id="hotkey-append-clear">Clear</button>
+              </div>
+              <span class="hint preview-hint" id="hotkey-append-preview"></span>
+            </div>
+
+            <div class="field">
+              <label for="hotkey-clipboard-image">OCR image from clipboard</label>
+              <div class="hotkey-row">
+                <input id="hotkey-clipboard-image" autocomplete="off" placeholder="Not set" aria-describedby="hotkey-clipboard-image-preview">
+                <button type="button" id="hotkey-clipboard-image-record" aria-pressed="false">Record</button>
+                <button type="button" id="hotkey-clipboard-image-clear">Clear</button>
+              </div>
+              <span class="hint preview-hint" id="hotkey-clipboard-image-preview"></span>
+            </div>
+
+            <div class="field" id="hotkey-repeat-region-row">
+              <label for="hotkey-repeat-region">Repeat last region</label>
+              <div class="hotkey-row">
+                <input id="hotkey-repeat-region" autocomplete="off" placeholder="Not set" aria-describedby="hotkey-repeat-region-preview">
+                <button type="button" id="hotkey-repeat-region-record" aria-pressed="false">Record</button>
+                <button type="button" id="hotkey-repeat-region-clear">Clear</button>
+              </div>
+              <span class="hint preview-hint" id="hotkey-repeat-region-preview"></span>
+            </div>
+            <p id="repeat-region-unsupported-note" class="hint" hidden>Repeat last region is not available on macOS because the system picker does not report selected coordinates.</p>
+          </div>
+        </details>
+
         <div class="field" id="engine-field">
           <label for="engine" id="engine-label">OCR engine</label>
           <select id="engine" hidden></select>
@@ -52,7 +127,10 @@
         </div>
 
         <div class="field">
-          <label for="language">Recognition language</label>
+          <div class="field-header">
+            <label for="language">Recognition language</label>
+            <button type="button" id="refresh-languages" class="btn-compact">Refresh languages</button>
+          </div>
           <select id="language"></select>
         </div>
 
@@ -62,8 +140,14 @@
             <span class="secondary-summary" id="secondary-languages-summary"></span>
           </div>
           <div id="secondary-languages-chips" class="chip-list" aria-live="polite" hidden></div>
+          <input type="search" id="secondary-languages-filter" class="filter-input" placeholder="Filter languages…" aria-label="Filter secondary languages" autocomplete="off">
           <div id="secondary-languages" class="checkbox-list" role="group" aria-labelledby="secondary-languages-label" aria-describedby="secondary-languages-hint"></div>
           <span class="hint" id="secondary-languages-hint">Optional fallback languages tried alongside the primary language.</span>
+        </div>
+
+        <div class="field" id="auto-detect-language-row" hidden>
+          <label class="check"><input type="checkbox" id="auto-detect-language" aria-describedby="auto-detect-language-hint"> <span>Automatically detect language</span></label>
+          <span class="hint check-hint" id="auto-detect-language-hint">Uses Apple Vision automatic language detection on macOS 13+.</span>
         </div>
 
         <div class="field" id="min-confidence-row" hidden>
@@ -78,16 +162,79 @@
         </div>
       </section>
 
-      <section class="card" aria-labelledby="section-behavior-heading">
-        <h2 id="section-behavior-heading">Behavior</h2>
-        <label class="check"><input type="checkbox" id="collapse"> <span>Collapse line breaks</span></label>
-        <label class="check"><input type="checkbox" id="login"> <span>Launch at login</span></label>
+      <section class="card" aria-labelledby="section-modes-heading">
+        <h2 id="section-modes-heading">OCR &amp; Clipboard Modes</h2>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="collapse"> <span>Collapse line breaks</span></label>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="smart-reflow" aria-describedby="smart-reflow-hint"> <span>Smart paragraph reflow &amp; de-hyphenation</span></label>
+          <span class="hint check-hint" id="smart-reflow-hint">Preserves blank-line paragraph breaks while joining wrapped lines and soft hyphens.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="code-mode" aria-describedby="code-mode-hint"> <span>Code / Literal mode — disable spellcheck autocorrection</span></label>
+          <span class="hint check-hint" id="code-mode-hint">Prevents dictionary correction from altering identifiers, paths, or commands.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="table-mode" aria-describedby="table-mode-hint"> <span>Table / Column layout (tab-separated)</span></label>
+          <span class="hint check-hint" id="table-mode-hint">Reconstructs horizontal columns with tabs for pasting into spreadsheets.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="append-mode" aria-describedby="append-mode-hint"> <span>Append to clipboard instead of replacing</span></label>
+          <span class="hint check-hint" id="append-mode-hint">Reads current clipboard text on capture and appends newly recognized text after a newline.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="login"> <span>Launch at login</span></label>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="section-feedback-heading">
+        <h2 id="section-feedback-heading">Feedback, Privacy &amp; Tray</h2>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="review-before-copy" aria-describedby="review-before-copy-hint"> <span>Review &amp; edit text before copying</span> <span class="optin-badge">Opt-in</span></label>
+          <span class="hint check-hint" id="review-before-copy-hint">Opens a compact in-memory popover to inspect or edit recognized text before writing to the clipboard.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="pill-preview" aria-describedby="pill-preview-hint"> <span>Show short text snippet in status pill</span> <span class="optin-badge">Opt-in</span></label>
+          <span class="hint check-hint" id="pill-preview-hint">Shows a brief single-line excerpt in the transient status pill. Off by default for screen-sharing privacy.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="session-history" aria-describedby="session-history-hint"> <span>Keep RAM-only recent captures in tray (cleared on quit)</span> <span class="optin-badge">Opt-in</span></label>
+          <span class="hint check-hint" id="session-history-hint">Stores up to 10 recent captures in memory only — never written to disk, wiped on quit or when turned off.</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="sound-feedback"> <span>Play sound cue on capture</span></label>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="pill-enabled"> <span>Show status pill</span></label>
+        </div>
+        <div class="field nested-field" id="pill-duration-row">
+          <div class="range-header">
+            <label for="pill-duration">Status pill duration</label>
+            <output id="pill-duration-value" for="pill-duration">1.8 s</output>
+          </div>
+          <div class="range-row">
+            <input type="range" id="pill-duration" min="500" max="10000" step="100" value="1800" aria-describedby="pill-duration-hint">
+          </div>
+          <span class="hint" id="pill-duration-hint">How long the status pill remains visible after a capture (0.5 s – 10.0 s).</span>
+        </div>
+        <div class="check-group">
+          <label class="check"><input type="checkbox" id="monochrome-tray-icon"> <span>Use monochrome tray icon</span></label>
+        </div>
       </section>
 
       <section id="updates" class="card" aria-labelledby="section-updates-heading">
         <h2 id="section-updates-heading">Updates</h2>
         <div class="update-pref">
           <label class="check"><input type="checkbox" id="updates-auto" aria-describedby="updates-disclosure"> <span>Check automatically for updates (daily)</span></label>
+          <div class="field">
+            <label for="update-channel">Update channel</label>
+            <select id="update-channel" aria-describedby="update-channel-hint">
+              <option value="stable">Stable</option>
+              <option value="beta">Beta (prereleases)</option>
+            </select>
+            <span class="hint" id="update-channel-hint">Stable tracks final releases. Beta also checks signed prereleases when available. Click Save settings to apply channel changes.</span>
+          </div>
           <p class="disclosure" id="updates-disclosure">When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. GitHub can see your IP address. The check does not send your app version, platform, an installation identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. &ldquo;Check for updates now&rdquo; makes one request even when automatic checks are off. Updates are only downloaded and installed after you confirm, and every package is verified with ClipOCR&rsquo;s embedded Ed25519 signing key before install.</p>
         </div>
         <div class="update-live" id="update-live" aria-busy="false">
@@ -105,23 +252,48 @@
             <button type="button" id="update-check">Check for updates now</button>
             <button type="button" id="update-install" class="btn-primary" hidden>Install update &amp; restart…</button>
             <button type="button" id="update-cancel" hidden>Cancel download</button>
+            <button type="button" id="update-skip" hidden>Skip version</button>
+            <button type="button" id="update-clear-skip" hidden>Clear skipped version</button>
             <button type="button" id="update-review" hidden>Release notes (opens in browser)</button>
           </div>
         </div>
       </section>
 
       <section id="diagnostics" class="card" hidden aria-labelledby="section-status-heading">
-        <h2 id="section-status-heading">Status</h2>
+        <h2 id="section-status-heading">Status &amp; Tools</h2>
         <dl class="diag-list">
           <dt>CLI IPC</dt><dd id="diag-ipc">—</dd>
           <dt>Launch at login</dt><dd id="diag-autostart">—</dd>
           <dt>Last capture</dt><dd id="diag-last-status">—</dd>
-          <dt id="diag-hotkey-error-label" hidden>Shortcut error</dt><dd id="diag-hotkey-error" hidden></dd>
+          <dt id="diag-shortcuts-paused-label" hidden>Shortcuts</dt><dd id="diag-shortcuts-paused" hidden></dd>
+          <dt id="diag-hotkey-error-label" hidden>Shortcut status</dt><dd id="diag-hotkey-error" hidden></dd>
+          <dt id="diag-linux-backend-label" hidden>Linux capture</dt><dd id="diag-linux-backend" hidden></dd>
+          <dt id="diag-tessdata-label" hidden>Tessdata paths</dt><dd id="diag-tessdata" hidden></dd>
         </dl>
         <div id="diag-permission-action" class="diag-action" hidden>
           <p class="diag-action-note">Screen Recording permission is required to capture screen regions on macOS.</p>
           <button type="button" id="open-screen-recording">Open Screen Recording Settings</button>
         </div>
+        <div id="diag-win-lang-action" class="diag-action diag-action-neutral" hidden>
+          <p class="diag-action-note">Install additional Windows OCR language packs in Windows Settings, then click Refresh languages above.</p>
+          <button type="button" id="open-windows-language-settings">Open Windows Language Settings</button>
+        </div>
+        <div class="diag-tools" role="group" aria-label="Diagnostic and configuration tools">
+          <button type="button" id="test-capture-btn">Test capture</button>
+          <button type="button" id="copy-diagnostics-btn">Copy diagnostics</button>
+          <button type="button" id="reveal-config-dir-btn">Open config folder</button>
+          <button type="button" id="export-config-btn">Export config…</button>
+          <button type="button" id="import-config-btn">Import config…</button>
+          <button type="button" id="reset-settings-btn" class="btn-danger">Reset to defaults</button>
+        </div>
+        <div id="reset-confirm" class="inline-confirm" hidden role="alert">
+          <p class="inline-confirm-text">Reset all ClipOCR settings to their defaults? Your saved config.toml will be overwritten.</p>
+          <div class="inline-confirm-actions">
+            <button type="button" id="reset-confirm-apply" class="btn-danger-solid">Reset settings</button>
+            <button type="button" id="reset-confirm-cancel">Cancel</button>
+          </div>
+        </div>
+        <p id="tools-status" class="tools-status" role="status" aria-live="polite"></p>
       </section>
     </fieldset>
 
@@ -142,10 +314,26 @@
     </div>
   </form>
 
-  <footer>Pixels never touch the clipboard. Copied text inherits OS clipboard syncing and clipboard-manager history. ClipOCR stores no OCR history.</footer>
+  <footer>Pixels never touch the clipboard. Copied text inherits OS clipboard syncing and clipboard-manager history. Optional session history stays in RAM only and is never written to disk.</footer>
 </main>
 
 <div id="progress" hidden role="status"><span id="progress-label">Recognizing text…</span></div>
+
+<main id="review" hidden>
+  <header class="review-header">
+    <h1 id="review-heading" tabindex="-1">Review captured text</h1>
+    <span id="review-meta" class="review-meta" aria-live="polite"></span>
+  </header>
+  <textarea id="review-text" rows="7" aria-label="Recognized text" spellcheck="false"></textarea>
+  <p id="review-status" class="review-status" role="status" aria-live="polite"></p>
+  <div class="review-actions">
+    <button type="button" id="review-copy" class="btn-primary">Copy</button>
+    <button type="button" id="review-copy-unwrapped">Copy unwrapped</button>
+    <button type="button" id="review-append">Append</button>
+    <button type="button" id="review-cancel">Cancel</button>
+  </div>
+  <p class="hint review-shortcuts-hint">Cmd/Ctrl+Enter to copy · Esc to cancel</p>
+</main>
 
 <main id="selftest" hidden>
   <h1>Interactive synthetic selftest</h1>

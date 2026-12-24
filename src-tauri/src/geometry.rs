@@ -359,6 +359,83 @@ pub fn rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, crat
     encode_fast_rgba_png(width, height, &opaque)
 }
 
+/// Translate an active drag `(start, cur)` by `(dx, dy)` in monitor-local
+/// logical coordinates while clamping the resulting rectangle strictly inside
+/// `[0.0, max_w] × [0.0, max_h]` and preserving exact width, height, and drag
+/// direction. Used for Spacebar-reposition and Arrow-key nudging on overlays.
+pub fn translate_drag_clamped(
+    start: (f64, f64),
+    cur: (f64, f64),
+    dx: f64,
+    dy: f64,
+    max_w: f64,
+    max_h: f64,
+) -> ((f64, f64), (f64, f64)) {
+    if ![start.0, start.1, cur.0, cur.1, dx, dy, max_w, max_h]
+        .iter()
+        .all(|v| v.is_finite())
+        || max_w <= 0.0
+        || max_h <= 0.0
+    {
+        return (start, cur);
+    }
+    let sx = start.0.clamp(0.0, max_w);
+    let sy = start.1.clamp(0.0, max_h);
+    let ex = cur.0.clamp(0.0, max_w);
+    let ey = cur.1.clamp(0.0, max_h);
+    let min_x = sx.min(ex);
+    let max_x = sx.max(ex);
+    let min_y = sy.min(ey);
+    let max_y = sy.max(ey);
+    let cdx = dx.clamp(-min_x, max_w - max_x);
+    let cdy = dy.clamp(-min_y, max_h - max_y);
+    ((sx + cdx, sy + cdy), (ex + cdx, ey + cdy))
+}
+
+/// Bright and dimmed opaque BGRA8 backing layers for frozen-screen overlays.
+pub type FrozenBgraLayers = (Vec<[u8; 4]>, Vec<[u8; 4]>);
+
+/// Convert a tightly-packed RGBA8 monitor frame into two opaque BGRA8 pixel
+/// buffers for frozen-screen overlay rendering: `(bright_bgra, dimmed_bgra)`,
+/// where `dimmed_bgra` blends black at `dim_alpha / 255` over the frame.
+/// Returns `None` if `rgba.len() != width * height * 4` or bounds fail.
+pub fn rgba_to_frozen_bgra_layers(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dim_alpha: u8,
+) -> Option<FrozenBgraLayers> {
+    if width == 0
+        || height == 0
+        || width > MAX_FRAME_DIM
+        || height > MAX_FRAME_DIM
+        || u64::from(width) * u64::from(height) > MAX_FRAME_PIXELS
+    {
+        return None;
+    }
+    let px_count = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
+    let expected = px_count.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let keep = u16::from(255u8.saturating_sub(dim_alpha));
+    let mut bright = Vec::with_capacity(px_count);
+    let mut dimmed = Vec::with_capacity(px_count);
+    for px in rgba.as_chunks::<4>().0 {
+        let b = px[2];
+        let g = px[1];
+        let r = px[0];
+        bright.push([b, g, r, 255]);
+        dimmed.push([
+            ((u16::from(b) * keep + 127) / 255) as u8,
+            ((u16::from(g) * keep + 127) / 255) as u8,
+            ((u16::from(r) * keep + 127) / 255) as u8,
+            255,
+        ]);
+    }
+    Some((bright, dimmed))
+}
+
 /// Platform selector boundary for per-monitor region overlays (implemented by
 /// `Win32RegionSelector` on Windows).
 #[async_trait::async_trait]
@@ -1157,5 +1234,42 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    #[test]
+    fn translate_drag_clamped_preserves_size_and_clamps_to_monitor_edges() {
+        // Normal shift inside bounds preserves exact size and direction.
+        let (s, e) =
+            translate_drag_clamped((10.0, 20.0), (110.0, 70.0), 50.0, -10.0, 1000.0, 500.0);
+        assert_eq!(s, (60.0, 10.0));
+        assert_eq!(e, (160.0, 60.0));
+
+        // Shift past right/top edges clamps without shrinking the rectangle.
+        let (s, e) =
+            translate_drag_clamped((900.0, 50.0), (980.0, 10.0), 500.0, -500.0, 1000.0, 500.0);
+        assert_eq!(s, (920.0, 40.0));
+        assert_eq!(e, (1000.0, 0.0));
+        assert!((e.0 - s.0 - 80.0).abs() < 1e-9);
+        assert!((s.1 - e.1 - 40.0).abs() < 1e-9);
+
+        // Non-finite input returns unchanged.
+        assert_eq!(
+            translate_drag_clamped((1.0, 2.0), (3.0, 4.0), f64::NAN, 0.0, 100.0, 100.0),
+            ((1.0, 2.0), (3.0, 4.0))
+        );
+    }
+
+    #[test]
+    fn rgba_to_frozen_bgra_layers_converts_channels_and_dims_opaque() {
+        let rgba = vec![200, 100, 50, 0, 255, 255, 255, 255];
+        let (bright, dimmed) = rgba_to_frozen_bgra_layers(2, 1, &rgba, 120).unwrap();
+        assert_eq!(bright, vec![[50, 100, 200, 255], [255, 255, 255, 255]]);
+        // keep = 255 - 120 = 135; 255 * 135 / 255 = 135
+        assert_eq!(dimmed[1], [135, 135, 135, 255]);
+        assert_eq!(dimmed[0][3], 255);
+        assert!(dimmed[0][0] < bright[0][0] && dimmed[0][2] < bright[0][2]);
+        // Rejects mismatched byte counts or zero dimensions.
+        assert!(rgba_to_frozen_bgra_layers(2, 1, &rgba[..4], 120).is_none());
+        assert!(rgba_to_frozen_bgra_layers(0, 1, &[], 120).is_none());
     }
 }
