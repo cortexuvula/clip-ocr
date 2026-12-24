@@ -1498,7 +1498,8 @@ mod named_pipe_tests {
             drop(thread.join().unwrap());
         }
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        if let Some(mut srv) = server_slot.lock().unwrap().take() {
+        let srv = server_slot.lock().unwrap().take();
+        if let Some(mut srv) = srv {
             srv.shutdown();
         }
     }

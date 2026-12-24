@@ -1390,16 +1390,16 @@ mod tests {
             dirty_monitor: None,
             done: None,
         });
-        let mut events = Vec::new();
+        let events = RefCell::new(Vec::new());
         let hwnds = destroy_overlays_with(
             &shared,
-            |h| events.push(("clear", h.0 as usize)),
-            || events.push(("release", 0)),
-            |h| events.push(("destroy", h.0 as usize)),
+            |h| events.borrow_mut().push(("clear", h.0 as usize)),
+            || events.borrow_mut().push(("release", 0)),
+            |h| events.borrow_mut().push(("destroy", h.0 as usize)),
         );
         assert_eq!(hwnds, vec![h1, h2]);
         assert_eq!(
-            events,
+            *events.borrow(),
             vec![
                 ("clear", 0x1001),
                 ("clear", 0x1002),
@@ -1412,15 +1412,15 @@ mod tests {
         assert!(shared.borrow().drag.is_none());
 
         // Second teardown (e.g. Drop after explicit teardown) is a no-op.
-        events.clear();
+        events.borrow_mut().clear();
         let second = destroy_overlays_with(
             &shared,
-            |h| events.push(("clear", h.0 as usize)),
-            || events.push(("release", 0)),
-            |h| events.push(("destroy", h.0 as usize)),
+            |h| events.borrow_mut().push(("clear", h.0 as usize)),
+            || events.borrow_mut().push(("release", 0)),
+            |h| events.borrow_mut().push(("destroy", h.0 as usize)),
         );
         assert!(second.is_empty());
-        assert!(events.is_empty());
+        assert!(events.borrow().is_empty());
     }
 
     #[test]
