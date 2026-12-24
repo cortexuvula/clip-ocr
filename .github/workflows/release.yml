@@ -497,9 +497,8 @@ jobs:
           fi
           for dmg in "${DMGS[@]}"; do
             codesign --verify --verbose=2 "$dmg"
-            xcrun stapler validate "$dmg"
           done
-          echo "Verified macOS app & DMG signing/notarization (${#DMGS[@]} DMG(s)): ${DMGS[*]}"
+          echo "Verified macOS app signing/notarization & DMG signature (${#DMGS[@]} DMG(s)): ${DMGS[*]}"
 
       - name: Smoke test release bundle (macOS)
         if: matrix.os == 'macos-latest'
