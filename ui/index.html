@@ -10,9 +10,25 @@
 <body>
 <main id="settings" hidden>
   <header class="page-header">
-    <h1>ClipOCR <small id="version"></small></h1>
+    <h1 id="settings-heading" tabindex="-1">ClipOCR <small id="version"></small></h1>
     <p class="subtitle">Screen text → clipboard. On-device OCR, no history.</p>
   </header>
+
+  <section id="update-banner" class="update-banner" aria-labelledby="update-banner-title" hidden>
+    <div class="update-banner-header">
+      <div class="update-banner-heading">
+        <h2 id="update-banner-title"></h2>
+        <span id="update-banner-date" class="update-meta" hidden></span>
+      </div>
+      <button type="button" id="update-banner-dismiss" class="banner-dismiss" aria-label="Dismiss update banner">×</button>
+    </div>
+    <p id="update-banner-notes" class="update-notes" hidden></p>
+    <p id="update-banner-fallback" class="update-fallback-note" hidden></p>
+    <div class="update-actions">
+      <button type="button" id="update-banner-install" class="btn-primary" hidden>Install update &amp; restart…</button>
+      <button type="button" id="update-banner-review" hidden>Release notes (opens in browser)</button>
+    </div>
+  </section>
 
   <form id="form">
     <fieldset id="settings-fields" class="settings-fields" disabled>
@@ -56,7 +72,7 @@
             <output id="min-confidence-value" for="min-confidence">0.50</output>
           </div>
           <div class="range-row">
-            <input type="range" id="min-confidence" min="0" max="1" step="0.05" value="0.5" aria-describedby="min-confidence-hint">
+            <input type="range" id="min-confidence" min="0" max="1" step="0.01" value="0.5" aria-describedby="min-confidence-hint">
           </div>
           <span class="hint" id="min-confidence-hint">Higher values reject uncertain OCR reads; 0.00 disables confidence gating.</span>
         </div>
@@ -74,12 +90,22 @@
           <label class="check"><input type="checkbox" id="updates-auto" aria-describedby="updates-disclosure"> <span>Check automatically for updates (daily)</span></label>
           <p class="disclosure" id="updates-disclosure">When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. GitHub can see your IP address. The check does not send your app version, platform, an installation identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. &ldquo;Check for updates now&rdquo; makes one request even when automatic checks are off. Updates are only downloaded and installed after you confirm, and every package is verified with ClipOCR&rsquo;s embedded Ed25519 signing key before install.</p>
         </div>
-        <div class="update-live">
-          <p id="update-status" role="status" aria-live="polite"></p>
+        <div class="update-live" id="update-live" aria-busy="false">
+          <p id="update-status" role="status" aria-live="polite" tabindex="-1"></p>
+          <div id="update-progress-wrap" class="update-progress-wrap" hidden>
+            <progress id="update-progress" max="100" aria-label="Update download progress"></progress>
+            <span id="update-progress-text" class="update-progress-text"></span>
+          </div>
+          <div id="update-details" class="update-details" hidden>
+            <p id="update-release-meta" class="update-meta" hidden></p>
+            <p id="update-notes" class="update-notes" hidden></p>
+            <p id="update-fallback-note" class="update-fallback-note" hidden></p>
+          </div>
           <div class="update-actions">
             <button type="button" id="update-check">Check for updates now</button>
-            <button type="button" id="update-install" hidden>Install update &amp; restart…</button>
-            <button type="button" id="update-review" hidden>Review update…</button>
+            <button type="button" id="update-install" class="btn-primary" hidden>Install update &amp; restart…</button>
+            <button type="button" id="update-cancel" hidden>Cancel download</button>
+            <button type="button" id="update-review" hidden>Release notes (opens in browser)</button>
           </div>
         </div>
       </section>
@@ -103,6 +129,14 @@
       <div class="save-row">
         <button type="submit" id="save-button" class="btn-primary" disabled>Save settings</button>
         <span id="dirty-indicator" class="dirty-badge" hidden>Unsaved changes</span>
+      </div>
+      <div id="unsaved-confirm" class="inline-confirm" hidden role="alert">
+        <p id="unsaved-confirm-text" class="inline-confirm-text"></p>
+        <div class="inline-confirm-actions">
+          <button type="button" id="unsaved-confirm-save" class="btn-primary">Save &amp; continue</button>
+          <button type="button" id="unsaved-confirm-discard">Continue without saving</button>
+          <button type="button" id="unsaved-confirm-cancel">Cancel</button>
+        </div>
       </div>
       <p id="status" role="status" aria-live="polite">Loading settings…</p>
     </div>

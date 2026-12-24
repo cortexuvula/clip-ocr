@@ -22,3 +22,7 @@ src-tauri/gen/schemas
 
 # Local security-scan scratch (matches at any depth)
 .mimosa/
+
+# Python
+__pycache__/
+*.pyc

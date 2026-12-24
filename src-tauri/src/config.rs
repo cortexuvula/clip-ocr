@@ -121,9 +121,12 @@ fn canonical_language(
     }
     #[cfg(target_os = "linux")]
     if engine == EngineId::Tesseract {
-        let normalized = crate::engine::normalize_linux_language(language);
-        if languages.iter().any(|l| l == normalized.as_str()) {
-            return Some(normalized);
+        let trimmed = language.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('-') {
+            let normalized = crate::engine::normalize_linux_language(trimmed);
+            if !normalized.is_empty() && languages.iter().any(|l| l == normalized.as_str()) {
+                return Some(normalized);
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -154,12 +157,18 @@ impl Config {
                 changed = true;
             }
         }
-        let mut resolved_secondary = Vec::with_capacity(self.secondary_languages.len());
-        for raw in &self.secondary_languages {
-            let entry = canonical_language(raw, self.engine, languages, false)
-                .unwrap_or_else(|| raw.clone());
-            if entry != self.language && !resolved_secondary.contains(&entry) {
-                resolved_secondary.push(entry);
+        let mut resolved_secondary = if self.engine == EngineId::WinRt {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.secondary_languages.len())
+        };
+        if self.engine != EngineId::WinRt {
+            for raw in &self.secondary_languages {
+                let entry = canonical_language(raw, self.engine, languages, false)
+                    .unwrap_or_else(|| raw.clone());
+                if entry != self.language && !resolved_secondary.contains(&entry) {
+                    resolved_secondary.push(entry);
+                }
             }
         }
         if resolved_secondary != self.secondary_languages {
@@ -184,11 +193,13 @@ impl Config {
         if !is_supported_language(&self.language, self.engine, languages) {
             return Err("Language is not supported by this platform's OCR engine".into());
         }
-        for lang in &self.secondary_languages {
-            if canonical_language(lang, self.engine, languages, false).is_none() {
-                return Err(
-                    "Secondary language is not supported by this platform's OCR engine".into(),
-                );
+        if self.engine != EngineId::WinRt {
+            for lang in &self.secondary_languages {
+                if canonical_language(lang, self.engine, languages, false).is_none() {
+                    return Err(
+                        "Secondary language is not supported by this platform's OCR engine".into(),
+                    );
+                }
             }
         }
         Ok(())
@@ -196,6 +207,26 @@ impl Config {
     pub fn load(root: &Path) -> Result<Self, String> {
         use std::io::Read;
         let path = root.join("config.toml");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err("Cannot read config.toml".into()),
+        };
+        let is_reparse_point = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                false
+            }
+        };
+        if meta.file_type().is_symlink() || is_reparse_point || !meta.file_type().is_file() {
+            return Err("Cannot read config.toml".into());
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -203,8 +234,12 @@ impl Config {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        match options.open(path) {
+        match options.open(&path) {
             Ok(file) => {
+                let file_meta = file.metadata().map_err(|_| "Cannot read config.toml")?;
+                if !file_meta.file_type().is_file() {
+                    return Err("Cannot read config.toml".into());
+                }
                 let mut bytes = Vec::new();
                 file.take(16_385)
                     .read_to_end(&mut bytes)
@@ -222,6 +257,7 @@ impl Config {
     }
     pub fn save(&self, root: &Path) -> Result<(), String> {
         use std::io::Write;
+        crate::storage::assure_private_dir(root).map_err(|_| "Unsafe private storage directory")?;
         let text = toml::to_string_pretty(self).map_err(|_| "Cannot serialize settings")?;
         let path = root.join(format!("config-{}.tmp", uuid::Uuid::new_v4()));
         let _cleanup = crate::storage::RemoveOnDrop(path.clone());
@@ -343,22 +379,23 @@ mod tests {
     #[test]
     fn update_opt_in_roundtrips_atomically() {
         let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("private");
         let opted_in = Config {
             update_checks: true,
             ..Config::default()
         };
-        opted_in.save(t.path()).unwrap();
-        assert!(Config::load(t.path()).unwrap().update_checks);
+        opted_in.save(&root).unwrap();
+        assert!(Config::load(&root).unwrap().update_checks);
         // Saving false over the file that said true (atomic replace).
         let opted_out = Config {
             update_checks: false,
             ..opted_in
         };
-        opted_out.save(t.path()).unwrap();
-        assert!(!Config::load(t.path()).unwrap().update_checks);
+        opted_out.save(&root).unwrap();
+        assert!(!Config::load(&root).unwrap().update_checks);
         // Exactly one config.toml exists (no stray temp files).
         assert_eq!(
-            std::fs::read_dir(t.path()).unwrap().count(),
+            std::fs::read_dir(&root).unwrap().count(),
             1,
             "atomic save must leave exactly one config file"
         );
@@ -367,12 +404,60 @@ mod tests {
     #[test]
     fn config_roundtrip_and_remote_override_rejection() {
         let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("private");
         let c = Config::default();
-        c.save(t.path()).unwrap();
-        assert_eq!(Config::load(t.path()).unwrap(), c);
+        c.save(&root).unwrap();
+        assert_eq!(Config::load(&root).unwrap(), c);
         assert!(toml::from_str::<Config>("engine = 'cloud'").is_err());
         assert!(toml::from_str::<Config>("provider = 'remote'").is_err());
         assert!(c.validate(&[]).is_err());
+    }
+
+    #[test]
+    fn config_load_rejects_directories_and_non_regular_files() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("config.toml")).unwrap();
+        assert_eq!(
+            Config::load(t.path()),
+            Err("Cannot read config.toml".into())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let t_link = tempfile::tempdir().unwrap();
+            let target = t_link.path().join("real.toml");
+            std::fs::write(&target, "").unwrap();
+            symlink(&target, t_link.path().join("config.toml")).unwrap();
+            assert_eq!(
+                Config::load(t_link.path()),
+                Err("Cannot read config.toml".into())
+            );
+
+            let t_fifo = tempfile::tempdir().unwrap();
+            let fifo = t_fifo.path().join("config.toml");
+            let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            // Must fail immediately via symlink_metadata without blocking on open(2).
+            assert_eq!(
+                Config::load(t_fifo.path()),
+                Err("Cannot read config.toml".into())
+            );
+        }
+    }
+
+    #[test]
+    fn config_save_rejects_unsafe_private_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("unsafe");
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(Config::default().save(&root).is_err());
+        assert!(!root.join("config.toml").exists());
     }
 
     #[test]
@@ -399,10 +484,14 @@ mod tests {
         };
         assert!(c.validate(&installed).is_ok());
         assert!(c.resolve_language(&installed));
-        assert_eq!(
-            c.secondary_languages,
-            vec!["fr-FR".to_owned(), "de-DE".to_owned()]
-        );
+        if cfg!(target_os = "windows") {
+            assert!(c.secondary_languages.is_empty());
+        } else {
+            assert_eq!(
+                c.secondary_languages,
+                vec!["fr-FR".to_owned(), "de-DE".to_owned()]
+            );
+        }
         assert!(!c.resolve_language(&installed));
 
         for bad_conf in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
@@ -416,7 +505,25 @@ mod tests {
             secondary_languages: vec!["xx-INVALID".to_owned()],
             ..c
         };
-        assert!(bad_secondary.validate(&installed).is_err());
+        if cfg!(target_os = "windows") {
+            assert!(bad_secondary.validate(&installed).is_ok());
+        } else {
+            assert!(bad_secondary.validate(&installed).is_err());
+        }
+    }
+
+    #[test]
+    fn winrt_resolve_language_clears_secondary_languages() {
+        let installed = vec!["en-US".to_owned(), "de-DE".to_owned()];
+        let mut c = Config {
+            engine: EngineId::WinRt,
+            language: "en-US".into(),
+            secondary_languages: vec!["xx-INVALID".into(), "de-DE".into()],
+            ..Config::default()
+        };
+        assert!(c.resolve_language(&installed));
+        assert!(c.secondary_languages.is_empty());
+        assert!(!c.resolve_language(&installed));
     }
 
     #[cfg(target_os = "windows")]
@@ -435,6 +542,7 @@ mod tests {
         assert!(invalid.validate(&installed).is_err());
         let installed_lang = Config {
             language: "de-DE".into(),
+            secondary_languages: vec!["xx-UNINSTALLED".into()],
             ..Config::default()
         };
         assert!(installed_lang.validate(&installed).is_ok());
@@ -464,12 +572,26 @@ mod tests {
         assert!(migrated.resolve_language(&installed));
         assert_eq!(migrated.language, "deu");
         assert_eq!(migrated.secondary_languages, vec!["eng".to_owned()]);
-        for bad in ["fra", "fr-CA", "xx-YY"] {
+        for bad in ["", "   ", "-invalid", "-en", "fra", "fr-CA", "xx-YY"] {
             let c = Config {
                 language: bad.into(),
                 ..Config::default()
             };
             assert!(c.validate(&installed).is_err(), "expected {bad:?} to fail");
+            let mut sec = Config {
+                language: "deu".into(),
+                secondary_languages: vec![bad.into()],
+                ..Config::default()
+            };
+            assert!(
+                sec.validate(&installed).is_err(),
+                "expected secondary {bad:?} to fail"
+            );
+            assert!(
+                !sec.resolve_language(&installed),
+                "invalid secondary {bad:?} must not mutate into eng"
+            );
+            assert_eq!(sec.secondary_languages, vec![bad.to_owned()]);
         }
         assert!(Config::default().validate(&[]).is_err());
     }

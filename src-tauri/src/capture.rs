@@ -10,6 +10,9 @@ use std::sync::{atomic::AtomicBool, Arc};
 use std::{path::PathBuf, time::Duration};
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(600);
 pub const OVERLAY_SELECT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Non-interactive deadline for grabbing a single frame after region selection
+/// has already completed (Windows WGC frame grab, Linux `grim`).
+pub const FRAME_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
 /// Slow compositors may need this raised. The Windows overlay sleeps this long
 /// after hiding its windows so the dim layer is gone before the frame grab.
 pub const OVERLAY_HIDE_GRACE: Duration = Duration::from_millis(250);
@@ -236,7 +239,7 @@ impl CaptureDevice for PlatformCapture {
                         (rx_fb, control)
                     }
                 };
-                collect_first_frame(rx, CAPTURE_DEADLINE, local, move || {
+                collect_first_frame(rx, FRAME_CAPTURE_DEADLINE, local, move || {
                     let _ = control.stop();
                 })
             })
@@ -533,7 +536,7 @@ fn capture_linux_png() -> Result<Vec<u8>, CaptureError> {
     let x11 = std::env::var("DISPLAY").ok();
     match select_linux_backend(wayland.as_deref(), x11.as_deref()) {
         Some(LinuxBackend::WlrootsThenPortal) => {
-            match capture_via_pipe(CAPTURE_DEADLINE, || {
+            match capture_via_pipe(FRAME_CAPTURE_DEADLINE, || {
                 // slurp prints the selected region as "x,y WxH" on stdout.
                 // grim -g captures exactly that region; "-" makes it write
                 // the PNG to stdout, so no capture file ever exists.
@@ -1846,5 +1849,12 @@ mod cross_platform_tests {
         assert!(PORTAL_SCREENSHOT_PY.contains("Gio.bus_get_sync"));
         assert!(PORTAL_SCREENSHOT_PY.contains("signal_subscribe"));
         assert!(PORTAL_SCREENSHOT_PY.contains("actual_path != expected_path"));
+    }
+
+    #[test]
+    fn frame_capture_deadline_is_bounded_below_interactive_timeouts() {
+        assert!(FRAME_CAPTURE_DEADLINE > Duration::ZERO);
+        assert!(FRAME_CAPTURE_DEADLINE < OVERLAY_SELECT_TIMEOUT);
+        assert!(OVERLAY_SELECT_TIMEOUT < CAPTURE_DEADLINE);
     }
 }

@@ -76,16 +76,37 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
 }
 #[cfg(unix)]
 pub async fn serve(listener: std::os::unix::net::UnixListener, handler: Arc<dyn RequestHandler>) {
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    serve_with_shutdown(listener, handler, rx).await;
+}
+
+/// Serve Unix CLI capture requests until `shutdown` fires (or a fatal accept
+/// error occurs). Dropping the listening socket on shutdown lets a self-update
+/// replacement instance take over `cli.sock` cleanly without hanging clients.
+#[cfg(unix)]
+pub async fn serve_with_shutdown(
+    listener: std::os::unix::net::UnixListener,
+    handler: Arc<dyn RequestHandler>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
     let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
         return;
     };
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
-        let (stream, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            res = listener.accept() => res,
+        };
+        let (stream, _) = match accepted {
             Ok(accepted) => accepted,
             Err(err) if is_transient_accept_error(&err) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
             }
             Err(_) => break,
         };
@@ -98,6 +119,48 @@ pub async fn serve(listener: std::os::unix::net::UnixListener, handler: Arc<dyn 
             let _permit = permit;
             respond(stream, handler).await;
         });
+    }
+}
+
+/// Handle owning a Unix CLI socket server shutdown channel (mirroring Windows
+/// [`ServerHandle`]). Calling [`Self::shutdown`] (or dropping) signals the
+/// accept loop to exit and removes our owned socket file if still present.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UnixServerHandle {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    socket_path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl UnixServerHandle {
+    pub fn new(shutdown: tokio::sync::oneshot::Sender<()>, root: &Path) -> Self {
+        Self {
+            shutdown: Some(shutdown),
+            socket_path: root.join("cli.sock"),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+            // Only remove our own same-UID socket file once, when actually
+            // shutting down; never touch symlinks, non-sockets, or a
+            // replacement server's socket on a subsequent drop/shutdown.
+            if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path) {
+                if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } {
+                    let _ = std::fs::remove_file(&self.socket_path);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 #[cfg(unix)]
@@ -998,6 +1061,33 @@ mod tests {
                 "errno {code} should be fatal"
             );
         }
+    }
+    #[test]
+    fn unix_server_handle_shutdown_is_idempotent_and_preserves_replacement_socket() {
+        let t = tempfile::tempdir().unwrap();
+        let sock = t.path().join("cli.sock");
+
+        let listener1 = bind(t.path()).unwrap();
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let mut handle1 = UnixServerHandle::new(tx1, t.path());
+
+        handle1.shutdown();
+        assert!(rx1.try_recv().is_ok());
+        assert!(!sock.exists());
+        drop(listener1);
+
+        // Bind a replacement server at the same `cli.sock` path, then drop
+        // the already-shut-down handle: it must NOT delete the replacement's socket.
+        let listener2 = bind(t.path()).unwrap();
+        assert!(sock.exists());
+        handle1.shutdown();
+        drop(handle1);
+        assert!(
+            sock.exists(),
+            "dropping an already-shut-down handle must not unlink replacement cli.sock"
+        );
+        let _stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        drop(listener2);
     }
 }
 

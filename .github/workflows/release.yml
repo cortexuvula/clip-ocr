@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# Prevent overlapping release runs for the same tag/version from racing on
+# draft creation, asset upload, or publish.
+concurrency:
+  group: release-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   create-release:
     name: Create GitHub Release
@@ -33,6 +39,7 @@ jobs:
 
       - name: Get version
         id: get_version
+        shell: bash
         env:
           DISPATCH_VERSION: ${{ github.event.inputs.version }}
         run: |
@@ -42,9 +49,12 @@ jobs:
             VERSION="${GITHUB_REF#refs/tags/}"
           fi
           # Reject malformed versions before anything is created — a bad tag
-          # must not ship to users.
-          if ! echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::Invalid version '$VERSION' (expected vX.Y.Z, e.g. v0.1.0)"
+          # must not ship to users. Matches update.rs::parse_version (no leading
+          # zeros on numeric components; dot-separated non-empty prerelease IDs).
+          # Full-string bash regex rejects multiline inputs that grep -E matches
+          # line-by-line (preventing GITHUB_OUTPUT injection/corruption).
+          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid version '$VERSION' (expected vX.Y.Z or vX.Y.Z-prerelease, e.g. v0.6.0)"
             exit 1
           fi
           if [[ "$VERSION" == *-* ]]; then
@@ -52,8 +62,8 @@ jobs:
           else
             IS_PRERELEASE="false"
           fi
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-          echo "IS_PRERELEASE=$IS_PRERELEASE" >> $GITHUB_OUTPUT
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Validate version consistency
         env:
@@ -67,14 +77,35 @@ jobs:
 
           tag = os.environ["RELEASE_VERSION"]
           with open("src-tauri/Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["package"]["version"]
+              cargo_pkg = tomllib.load(f)["package"]
+              cargo_name = cargo_pkg["name"]
+              cargo_ver = cargo_pkg["version"]
           with open("src-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
-              tauri_ver = json.load(f)["version"]
+              tauri_conf = json.load(f)
+              tauri_ver = tauri_conf["version"]
+          with open("Cargo.lock", "rb") as f:
+              lock_pkgs = tomllib.load(f).get("package", [])
+          lock_matches = [p["version"] for p in lock_pkgs if p.get("name") == cargo_name]
+          if len(lock_matches) != 1:
+              print(
+                  f"::error::Expected 1 '{cargo_name}' entry in Cargo.lock, found {len(lock_matches)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          lock_ver = lock_matches[0]
 
           if cargo_ver != tauri_ver:
               print(
                   f"::error::Version mismatch: src-tauri/Cargo.toml has '{cargo_ver}' "
                   f"but src-tauri/tauri.conf.json has '{tauri_ver}'",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if cargo_ver != lock_ver:
+              print(
+                  f"::error::Version mismatch: src-tauri/Cargo.toml has '{cargo_ver}' "
+                  f"but Cargo.lock has '{lock_ver}' (run cargo update --workspace)",
                   file=sys.stderr,
               )
               sys.exit(1)
@@ -87,7 +118,17 @@ jobs:
                   file=sys.stderr,
               )
               sys.exit(1)
+
+          with open("src-tauri/tauri.release.conf.json", "r", encoding="utf-8") as f:
+              release_conf = json.load(f)
+          if release_conf.get("bundle", {}).get("createUpdaterArtifacts") is not True:
+              print(
+                  "::error::src-tauri/tauri.release.conf.json must set bundle.createUpdaterArtifacts=true",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
           PY
+          node scripts/verify_release_manifest.js check-config src-tauri/tauri.conf.json
 
       - name: Create release
         id: create-release
@@ -120,13 +161,25 @@ jobs:
               if (e.status !== 404) throw e;
               return null;
             });
-            if (ref) {
+            // GitHub's GET /git/ref/{ref} returns HTTP 200 with an Array of
+            // prefix-matching refs when the exact ref is absent (e.g.
+            // refs/tags/v0.6.1-rc.1 exists when dispatching v0.6.1). Match
+            // only the exact ref name.
+            const exactRefName = `refs/tags/${tag}`;
+            const refData = !ref
+              ? null
+              : Array.isArray(ref.data)
+                ? ref.data.find((r) => r.ref === exactRefName) ?? null
+                : ref.data.ref === exactRefName
+                  ? ref.data
+                  : null;
+            if (refData) {
               // An annotated tag's ref points at a tag object, not a
               // commit — resolve through it to the tagged commit.
               // Deliberately NOT wrapped in a catch: the ref exists, so
               // a failure here must fail the job, not skip verification.
-              let taggedSha = ref.data.object.sha;
-              if (ref.data.object.type === 'tag') {
+              let taggedSha = refData.object.sha;
+              if (refData.object.type === 'tag') {
                 const annotated = await github.rest.git.getTag({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
@@ -139,7 +192,7 @@ jobs:
               // event), and that push is what created the tag — accept it.
               // On workflow_dispatch context.sha is always a commit, so
               // this can never excuse a genuine mismatch there.
-              if (taggedSha !== context.sha && ref.data.object.sha !== context.sha) {
+              if (taggedSha !== context.sha && refData.object.sha !== context.sha) {
                 core.setFailed(
                   `Tag ${tag} exists and points at commit ${taggedSha}, but this ` +
                   `run built ${context.sha} (event: ${context.eventName}). Refusing ` +
@@ -149,32 +202,35 @@ jobs:
                 return;
               }
             }
-            // Dedupe: a prior run (or a tag re-move) may have left a DRAFT
-            // for this tag. Delete drafts only — a published release for this
-            // tag means the version already shipped and must NOT be silently
-            // removed: refuse loudly instead of deleting live assets.
-            try {
-              const existing = await github.rest.repos.getReleaseByTag({
+            // Dedupe: a prior run (or a tag re-move) may have left one or more
+            // DRAFTS for this tag. GitHub's getReleaseByTag returns 404 for
+            // drafts, so paginate listReleases instead. Delete drafts only — a
+            // published release for this tag means the version already shipped
+            // and must NOT be silently removed: refuse loudly instead.
+            const allReleases = await github.paginate(
+              github.rest.repos.listReleases,
+              {
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                tag
-              });
-              if (existing.data.draft) {
-                await github.rest.repos.deleteRelease({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  release_id: existing.data.id
-                });
-                console.log(`Deleted superseded draft ${existing.data.id} for ${tag}`);
-              } else {
-                core.setFailed(
-                  `Release ${tag} already exists and is published (id ${existing.data.id}). ` +
-                  `Refusing to delete a published release — bump the version instead.`
-                );
-                return;
+                per_page: 100
               }
-            } catch (e) {
-              if (e.status !== 404) throw e;
+            );
+            const matching = allReleases.filter((r) => r.tag_name === tag);
+            const published = matching.find((r) => !r.draft);
+            if (published) {
+              core.setFailed(
+                `Release ${tag} already exists and is published (id ${published.id}). ` +
+                `Refusing to delete a published release — bump the version instead.`
+              );
+              return;
+            }
+            for (const draft of matching.filter((r) => r.draft)) {
+              await github.rest.repos.deleteRelease({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: draft.id
+              });
+              console.log(`Deleted superseded draft ${draft.id} for ${tag}`);
             }
             // target_commitish is unused when the tag already exists (tag
             // pushes), so this only pins NEW (workflow_dispatch) tags —
@@ -210,8 +266,6 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: ./src-tauri -> target
 
       - name: Install Linux dependencies
         run: |
@@ -228,8 +282,11 @@ jobs:
             tesseract-ocr \
             tesseract-ocr-eng
 
-      - name: Frontend JS syntax check
-        run: node --check ui/app.js
+      - name: Frontend & release verifier JS checks
+        run: |
+          node --check ui/app.js
+          node --check scripts/verify_release_manifest.js
+          node --test scripts/verify_release_manifest.test.js
 
       - name: Rust formatting check
         run: cargo fmt --all -- --check
@@ -243,9 +300,12 @@ jobs:
         run: cargo test --locked
         working-directory: src-tauri
 
+      - name: Tessdata fail-then-pass proof (Linux native)
+        run: python3 scripts/check_tessdata_mutations.py --linux
+
   build-release:
     name: Build Release (${{ matrix.os }})
-    needs: create-release
+    needs: [create-release, quality-gate]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # Uploads build artifacts to the draft release.
@@ -278,8 +338,6 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: ./src-tauri -> target
 
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-24.04'
@@ -298,12 +356,39 @@ jobs:
             tesseract-ocr-eng
 
       - name: Rust clippy
+        if: matrix.os != 'ubuntu-24.04'
         run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 
       - name: Rust tests
+        if: matrix.os != 'ubuntu-24.04'
         run: cargo test --locked
         working-directory: src-tauri
+
+      - name: Verify required signing secrets
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Missing required secret: TAURI_SIGNING_PRIVATE_KEY"
+            exit 1
+          fi
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            for var in BUILD_CERTIFICATE_BASE64 P12_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+              if [ -z "${!var}" ]; then
+                echo "::error::Missing required macOS signing/notarization secret: $var"
+                exit 1
+              fi
+            done
+          fi
 
       # macOS universal binary (arm64 + x86_64), signed with Developer ID and
       # notarized. Tauri's notarization env: APPLE_API_KEY = the ASC Key ID
@@ -315,7 +400,9 @@ jobs:
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
+          umask 077
           printf '%s' "$APPLE_API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
           echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -325,7 +412,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.P12_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -340,6 +427,31 @@ jobs:
           includeUpdaterJson: false
           args: --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
 
+      - name: Verify macOS code signing and notarization
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          APP="target/universal-apple-darwin/release/bundle/macos/ClipOCR.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Expected macOS app bundle not found at $APP"
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute --verbose=2 "$APP"
+          shopt -s nullglob
+          DMGS=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -eq 0 ]; then
+            echo "::error::Expected macOS DMG not found under target/universal-apple-darwin/release/bundle/dmg/"
+            exit 1
+          fi
+          echo "Verified macOS app signing/notarization and found ${#DMGS[@]} DMG(s): ${DMGS[*]}"
+
+      - name: Clean up Apple notarization key
+        if: always() && matrix.os == 'macos-latest'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+
       # Windows x64
       - name: Build and upload (Windows)
         if: matrix.os == 'windows-latest'
@@ -347,7 +459,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: false
@@ -360,7 +472,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           includeUpdaterJson: false
@@ -374,74 +486,88 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Unified updater + check manifest for stable releases only (prereleases
-      # skip latest.json and stay prerelease:true so stable clients never pull
-      # a prerelease). Including notes_url preserves backwards compatibility
-      # with v0.4.x/v0.5.0 check-only clients while platforms powers
-      # tauri-plugin-updater Ed25519-verified self-updates.
-      - name: Generate and upload unified latest.json
-        if: needs.create-release.outputs.is_prerelease != 'true'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # Cryptographically verify all signed updater artifacts against the
+      # embedded Ed25519 minisign pubkey in src-tauri/tauri.conf.json (for BOTH
+      # stable and prerelease builds), then generate, validate, and upload the
+      # unified latest.json manifest for stable releases only.
+      - name: Verify updater signatures and upload unified latest.json
         env:
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
+          IS_PRERELEASE: ${{ needs.create-release.outputs.is_prerelease }}
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
+            const path = require('path');
+            const verifier = require(path.resolve('scripts/verify_release_manifest.js'));
+
             const releaseId = Number(process.env.RELEASE_ID);
             const tag = process.env.RELEASE_VERSION;
             const version = tag.replace(/^v/, '');
+            const isPrerelease = process.env.IS_PRERELEASE === 'true';
             const owner = context.repo.owner;
             const repo = context.repo.repo;
+
+            const updaterCfg = verifier.readUpdaterConfig(
+              path.resolve('src-tauri/tauri.conf.json')
+            );
 
             const allAssets = await github.paginate(
               github.rest.repos.listReleaseAssets,
               { owner, repo, release_id: releaseId, per_page: 100 }
             );
-            const byName = new Map(allAssets.map((a) => [a.name, a]));
 
-            const findSigned = (predicate) => {
-              const artifact = allAssets.find(
-                (a) => predicate(a.name) && byName.has(`${a.name}.sig`)
-              );
-              if (!artifact) return null;
-              return { artifact, sigAsset: byName.get(`${artifact.name}.sig`) };
-            };
+            // Requires exact uniqueness (count === 1) for macOS universal,
+            // Windows NSIS, Windows MSI, and Linux AppImage — preventing
+            // cross-installer fallback or ambiguous asset selection.
+            const { mac, winNsis, winMsi, linux } = verifier.selectSignedAssets(allAssets);
 
-            const mac = findSigned((n) => n.endsWith('.app.tar.gz'));
-            const winNsis = findSigned((n) => n.endsWith('-setup.exe'));
-            const winMsi = findSigned((n) => n.endsWith('.msi'));
-            const winDefault = winNsis || winMsi;
-            const linux = findSigned((n) => n.endsWith('.AppImage'));
-
-            const missing = [];
-            if (!mac) missing.push('macOS universal (*.app.tar.gz + .sig)');
-            if (!winDefault) missing.push('Windows x64 (*-setup.exe or *.msi + .sig)');
-            if (!linux) missing.push('Linux x64 (*.AppImage + .sig)');
-            if (missing.length > 0) {
-              const names = allAssets.map((a) => a.name).sort().join(', ');
-              core.setFailed(
-                `Missing required signed updater artifacts: ${missing.join('; ')}. ` +
-                `Uploaded assets: [${names}]`
-              );
-              return;
-            }
-
-            const readSig = async (sigAsset) => {
+            const downloadBytes = async (asset) => {
               const res = await github.rest.repos.getReleaseAsset({
                 owner,
                 repo,
-                asset_id: sigAsset.id,
+                asset_id: asset.id,
                 headers: { accept: 'application/octet-stream' }
               });
-              const bytes = Buffer.isBuffer(res.data)
-                ? res.data
-                : Buffer.from(res.data);
-              const sig = bytes.toString('utf8').trim();
+              return Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
+            };
+
+            const verifyAndReadSig = async (label, entry) => {
+              const [artifactBytes, sigBytes] = await Promise.all([
+                downloadBytes(entry.artifact),
+                downloadBytes(entry.sigAsset)
+              ]);
+              const sig = sigBytes.toString('utf8').trim();
               if (!sig) {
-                throw new Error(`Empty signature asset: ${sigAsset.name}`);
+                throw new Error(`Empty signature asset: ${entry.sigAsset.name}`);
               }
+              const verified = verifier.verifyMinisignArtifact({
+                pubkeyB64: updaterCfg.pubkey,
+                sigB64: sig,
+                artifactBytes,
+                expectedVersion: version,
+                requireSignedVersion: true
+              });
+              console.log(
+                `Verified ${label} (${entry.artifact.name}, ${artifactBytes.length} bytes): ` +
+                `keyId=${verified.keyId} prehashed=${verified.isPrehashed} signedVersion=${verified.signedVersion}`
+              );
               return sig;
             };
+
+            const macSig = await verifyAndReadSig('macOS universal', mac);
+            const winNsisSig = await verifyAndReadSig('Windows x64 NSIS', winNsis);
+            const winMsiSig = await verifyAndReadSig('Windows x64 MSI', winMsi);
+            const linuxSig = await verifyAndReadSig('Linux x64 AppImage', linux);
+
+            if (isPrerelease) {
+              console.log(`Prerelease ${tag}: all updater signatures verified; skipping latest.json upload.`);
+              return;
+            }
 
             // Use the canonical published tag URL rather than draft browser_download_url
             // (which can carry an untagged-<sha> path before draft:false).
@@ -449,38 +575,31 @@ jobs:
               `https://github.com/${owner}/${repo}/releases/download/${tag}/${encodeURIComponent(assetName)}`;
 
             const macEntry = {
-              signature: await readSig(mac.sigAsset),
+              signature: macSig,
               url: downloadUrl(mac.artifact.name)
             };
-            const winNsisEntry = winNsis
-              ? {
-                  signature: await readSig(winNsis.sigAsset),
-                  url: downloadUrl(winNsis.artifact.name)
-                }
-              : null;
-            const winMsiEntry = winMsi
-              ? {
-                  signature: await readSig(winMsi.sigAsset),
-                  url: downloadUrl(winMsi.artifact.name)
-                }
-              : null;
+            const winNsisEntry = {
+              signature: winNsisSig,
+              url: downloadUrl(winNsis.artifact.name)
+            };
+            const winMsiEntry = {
+              signature: winMsiSig,
+              url: downloadUrl(winMsi.artifact.name)
+            };
             const linuxEntry = {
-              signature: await readSig(linux.sigAsset),
+              signature: linuxSig,
               url: downloadUrl(linux.artifact.name)
             };
 
             const platforms = {
               'darwin-aarch64': macEntry,
               'darwin-x86_64': macEntry,
-              'windows-x86_64': winNsisEntry || winMsiEntry,
-              'linux-x86_64': linuxEntry
+              'windows-x86_64': winNsisEntry,
+              'windows-x86_64-nsis': winNsisEntry,
+              'windows-x86_64-msi': winMsiEntry,
+              'linux-x86_64': linuxEntry,
+              'linux-x86_64-appimage': linuxEntry
             };
-            if (winNsisEntry) {
-              platforms['windows-x86_64-nsis'] = winNsisEntry;
-            }
-            if (winMsiEntry) {
-              platforms['windows-x86_64-msi'] = winMsiEntry;
-            }
 
             const manifest = {
               version,
@@ -489,6 +608,17 @@ jobs:
               pub_date: new Date().toISOString(),
               platforms
             };
+
+            const manifestText = JSON.stringify(manifest, null, 2) + '\n';
+            const checked = verifier.validateLatestJson({
+              manifestText,
+              expectedVersion: version,
+              owner,
+              repo
+            });
+            console.log(
+              `Validated latest.json (${checked.byteLen} bytes, ${checked.platformCount} platforms)`
+            );
 
             // Remove any prior latest.json before uploading (e.g. rerun).
             for (const existing of allAssets.filter((a) => a.name === 'latest.json')) {
@@ -504,7 +634,7 @@ jobs:
               repo,
               release_id: releaseId,
               name: 'latest.json',
-              data: JSON.stringify(manifest, null, 2) + '\n',
+              data: manifestText,
               headers: { 'content-type': 'application/json' }
             });
 

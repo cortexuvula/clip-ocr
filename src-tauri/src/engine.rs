@@ -284,14 +284,18 @@ fn is_plain_language(lang: &str) -> bool {
 /// must be configured as the traineddata code itself.
 #[cfg(any(target_os = "linux", test))]
 fn normalize_linux_tag(code: &str) -> String {
-    let primary = code
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return "eng".to_owned();
+    }
+    let primary = trimmed
         .split('-')
         .next()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
     let mapped = match primary.as_str() {
-        "" | "en" | "us" => "eng",
+        "en" | "us" => "eng",
         "af" => "afr",
         "ar" => "ara",
         "bg" => "bul",
@@ -379,7 +383,9 @@ fn normalize(code: &str) -> String {
 
 #[cfg(any(target_os = "linux", test))]
 fn datapath_for(dirs: &[std::path::PathBuf], lang: &str) -> Option<String> {
-    crate::tessdata::resolve_in(dirs, lang).and_then(|p| path_to_utf8(&p))
+    dirs.iter()
+        .filter(|d| crate::tessdata::has_language(d, lang))
+        .find_map(|d| path_to_utf8(d))
 }
 
 /// Join a primary Tesseract language code with deduplicated, resolved secondary
@@ -1108,6 +1114,48 @@ mod common_tests {
         assert_eq!(lang, "fra+deu");
         assert_eq!(datapath, None);
 
+        // Leading-hyphen tags must NOT normalize to "eng" or bypass validation.
+        for bad in ["-bad", "---", "-../../etc", " -foo"] {
+            assert_eq!(
+                normalize_linux_tag(bad),
+                "",
+                "leading-hyphen tag {bad:?} must not fall back to eng"
+            );
+            assert_eq!(
+                resolve_tesseract_spec(&RecognizeOptions::new(bad), std::slice::from_ref(&dir)),
+                Err(Failure::Engine),
+                "leading-hyphen primary {bad:?} must fail even when eng is installed"
+            );
+            assert_eq!(
+                resolve_tesseract_spec(&RecognizeOptions::new(bad), &[]),
+                Err(Failure::Engine),
+                "leading-hyphen primary {bad:?} must fail when datapath is None"
+            );
+            let bad_sec_with_dir = RecognizeOptions {
+                language: "fra".into(),
+                secondary_languages: vec![bad.into()],
+                min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+            };
+            let (lang, resolved_dp) =
+                resolve_tesseract_spec(&bad_sec_with_dir, std::slice::from_ref(&dir)).unwrap();
+            assert_eq!(
+                lang, "fra",
+                "leading-hyphen secondary {bad:?} must not inject eng"
+            );
+            assert_eq!(resolved_dp.as_deref(), dir.to_str());
+
+            let bad_sec_unpacked = RecognizeOptions {
+                language: "fra".into(),
+                secondary_languages: vec![bad.into()],
+                min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+            };
+            assert_eq!(
+                resolve_tesseract_spec(&bad_sec_unpacked, &[]),
+                Err(Failure::Engine),
+                "leading-hyphen secondary {bad:?} must fail when datapath is None"
+            );
+        }
+
         // When datapath is None, non-plain primary or secondary tokens (path traversal
         // or `+` injection) must be rejected before reaching Tesseract::new.
         for bad in ["../eng", "eng/../../etc", "eng+deu", ".hidden", "a b"] {
@@ -1139,6 +1187,24 @@ mod common_tests {
         assert_eq!(path_to_utf8(non_utf8), None);
         let valid = std::path::Path::new("/tmp/tessdata-valid");
         assert_eq!(path_to_utf8(valid).as_deref(), Some("/tmp/tessdata-valid"));
+
+        // On filesystems that allow non-UTF-8 directory names (e.g. Linux
+        // ext4/tmpfs), verify datapath_for skips a non-UTF-8 matching dir and
+        // falls through to a subsequent valid UTF-8 directory.
+        let t = tempfile::tempdir().unwrap();
+        let fallback = t.path().join("utf8-tessdata");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::write(fallback.join("eng.traineddata"), b"synthetic").unwrap();
+        let mut raw_bytes = t.path().as_os_str().as_bytes().to_vec();
+        raw_bytes.extend_from_slice(b"/tessdata-\xff");
+        let non_utf8_dir = std::path::PathBuf::from(OsStr::from_bytes(&raw_bytes));
+        if std::fs::create_dir(&non_utf8_dir).is_ok() {
+            std::fs::write(non_utf8_dir.join("eng.traineddata"), b"synthetic").unwrap();
+            assert_eq!(
+                datapath_for(&[non_utf8_dir, fallback.clone()], "eng").as_deref(),
+                fallback.to_str()
+            );
+        }
     }
 
     #[test]

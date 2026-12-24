@@ -51,9 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, GWLP_USERDATA,
     HWND_TOPMOST, IDC_CROSS, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
-    WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::OVERLAY_SELECT_TIMEOUT;
@@ -368,6 +368,18 @@ fn mouse_lparam(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Cancel an active overlay interaction (Esc, right-click, `WM_CLOSE`,
+/// `WM_DESTROY`, or `WM_QUIT`), returning `true` when an active drag was
+/// cleared and the caller must call `ReleaseCapture`.
+fn cancel_overlay(shared: &mut Shared) -> bool {
+    let had_drag = shared.drag.take().is_some();
+    shared.dirty_monitor = None;
+    if shared.done.is_none() {
+        shared.done = Some(Outcome::Cancelled);
+    }
+    had_drag
+}
+
 /// Process `WM_LBUTTONUP` against `Shared`. Returns `true` when an active drag
 /// finished (caller must call `ReleaseCapture`), or `false` for a stray
 /// button-up when no drag is active (e.g. after `WM_CAPTURECHANGED`).
@@ -502,9 +514,7 @@ unsafe extern "system" fn overlay_wndproc(
                 let Ok(mut shared) = shared_cell.try_borrow_mut() else {
                     return LRESULT(0);
                 };
-                let had = shared.drag.take().is_some();
-                shared.done = Some(Outcome::Cancelled);
-                had
+                cancel_overlay(&mut shared)
             };
             if had_drag {
                 let _ = unsafe { ReleaseCapture() };
@@ -521,13 +531,30 @@ unsafe extern "system" fn overlay_wndproc(
                     let Ok(mut shared) = shared_cell.try_borrow_mut() else {
                         return LRESULT(0);
                     };
-                    let had = shared.drag.take().is_some();
-                    shared.done = Some(Outcome::Cancelled);
-                    had
+                    cancel_overlay(&mut shared)
                 };
                 if had_drag {
                     let _ = unsafe { ReleaseCapture() };
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE | WM_DESTROY => {
+            // Alt+F4 / external close (`WM_CLOSE`) must cancel and let
+            // `overlay_guard.teardown()` destroy all HWNDs cleanly, rather
+            // than letting `DefWindowProcW` destroy one overlay while the
+            // modal pump stays wedged until `OVERLAY_SELECT_TIMEOUT`.
+            // `WM_DESTROY` is a defensive fallback if an HWND is destroyed
+            // externally while the pump is active (normal teardown clears
+            // GWLP_USERDATA before DestroyWindow, so it never enters here).
+            let had_drag = {
+                let Ok(mut shared) = shared_cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                cancel_overlay(&mut shared)
+            };
+            if had_drag {
+                let _ = unsafe { ReleaseCapture() };
             }
             LRESULT(0)
         }
@@ -1081,6 +1108,16 @@ impl Win32RegionSelector {
             }
             // SAFETY: msg buffer valid for the call.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    let had_drag = {
+                        let mut s = shared.borrow_mut();
+                        cancel_overlay(&mut s)
+                    };
+                    if had_drag {
+                        let _ = unsafe { ReleaseCapture() };
+                    }
+                    break;
+                }
                 // SAFETY: standard translate/dispatch of a removed message;
                 // no RefCell borrow is held during DispatchMessageW.
                 unsafe {
@@ -1455,5 +1492,34 @@ mod tests {
         assert!(res.is_err());
         let after = unsafe { GetThreadDpiAwarenessContext() };
         assert!(unsafe { AreDpiAwarenessContextsEqual(before, after) }.as_bool());
+    }
+
+    #[test]
+    fn cancel_overlay_clears_drag_dirty_state_and_preserves_existing_outcome() {
+        let mut shared = Shared {
+            monitors: Vec::new(),
+            scratch: Vec::new(),
+            hwnds: Vec::new(),
+            drag: Some((0, (10.0, 20.0))),
+            cur: (30.0, 40.0),
+            dirty_monitor: Some(0),
+            done: None,
+        };
+        assert!(cancel_overlay(&mut shared));
+        assert!(shared.drag.is_none());
+        assert!(shared.dirty_monitor.is_none());
+        assert_eq!(shared.done, Some(Outcome::Cancelled));
+
+        // Second cancel (e.g. WM_DESTROY after WM_CLOSE) is a no-op and does
+        // not overwrite an already-recorded selection outcome.
+        let rect = CaptureRect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        };
+        shared.done = Some(Outcome::Selected(rect));
+        assert!(!cancel_overlay(&mut shared));
+        assert_eq!(shared.done, Some(Outcome::Selected(rect)));
     }
 }

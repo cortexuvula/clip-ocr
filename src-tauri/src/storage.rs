@@ -308,7 +308,12 @@ pub fn assure_private_dir(path: &Path) -> Result<(), Failure> {
                 return Err(e);
             }
         }
-        win_security::verify_owner_only_dacl(path)?;
+        if let Err(e) = win_security::verify_owner_only_dacl(path) {
+            if created {
+                let _ = fs::remove_dir(path);
+            }
+            return Err(e);
+        }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = created;

@@ -40,8 +40,6 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: ./src-tauri -> target
 
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-24.04'
@@ -59,9 +57,12 @@ jobs:
             tesseract-ocr \
             tesseract-ocr-eng
 
-      - name: Frontend JS syntax check
+      - name: Frontend & release verifier JS checks
         if: matrix.os == 'ubuntu-24.04'
-        run: node --check ui/app.js
+        run: |
+          node --check ui/app.js
+          node --check scripts/verify_release_manifest.js
+          node --test scripts/verify_release_manifest.test.js
 
       - name: Rust formatting check
         if: matrix.os == 'ubuntu-24.04'
@@ -80,11 +81,12 @@ jobs:
       # mutation must fail its named assertion (not merely fail compilation),
       # then pass after the script restores precisely its own source edit.
       - name: Tessdata fail-then-pass proof (Linux native)
+        id: tessdata-proof
         if: matrix.os == 'ubuntu-24.04'
         run: python3 scripts/check_tessdata_mutations.py --linux
 
       - name: Upload tessdata mutation evidence
-        if: always() && matrix.os == 'ubuntu-24.04'
+        if: (success() || failure()) && steps.tessdata-proof.outcome != 'skipped' && matrix.os == 'ubuntu-24.04'
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
         with:
           name: tessdata-mutation-evidence
@@ -110,6 +112,7 @@ jobs:
           path: |
             target/debug/clipocr.exe
             target/debug/clipocr
+            target/debug/bundle/macos/**
             target/debug/bundle/**/*.msi
             target/debug/bundle/**/*.exe
             target/debug/bundle/**/*.AppImage

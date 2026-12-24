@@ -386,13 +386,45 @@ fn normalize_maps_configured_tags_to_traineddata_codes() {
 /// plausible-looking garbage on the clipboard.
 #[test]
 fn normalize_never_falls_back_to_english_for_an_unknown_tag() {
-    for tag in ["xx", "tlh", "zh", "sr", "chi_sim", "srp_latn"] {
+    for tag in [
+        "xx",
+        "tlh",
+        "zh",
+        "sr",
+        "chi_sim",
+        "srp_latn",
+        "-bad",
+        "---",
+        "-../../etc",
+        " -foo",
+    ] {
         let mapped = linux::normalize(tag);
         assert_ne!(
             mapped, "eng",
             "{tag:?} must not be rewritten to English as a silent fall-back"
         );
     }
+}
+
+#[test]
+fn datapath_skips_non_utf8_match_to_use_valid_utf8_fallback() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let t = tempfile::tempdir().unwrap();
+    let mut raw_bytes = t.path().as_os_str().as_bytes().to_vec();
+    raw_bytes.extend_from_slice(b"/tessdata-\xff");
+    let non_utf8_dir = PathBuf::from(OsStr::from_bytes(&raw_bytes));
+    std::fs::create_dir(&non_utf8_dir).unwrap();
+    std::fs::write(non_utf8_dir.join("eng.traineddata"), b"synthetic").unwrap();
+
+    let fallback = t.path().join("utf8-tessdata");
+    std::fs::create_dir(&fallback).unwrap();
+    std::fs::write(fallback.join("eng.traineddata"), b"synthetic").unwrap();
+
+    assert_eq!(
+        linux::datapath_for(&[non_utf8_dir, fallback.clone()], "eng").as_deref(),
+        fallback.to_str()
+    );
 }
 
 #[test]

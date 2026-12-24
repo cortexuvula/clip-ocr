@@ -364,3 +364,168 @@ fn unix_bind_rejects_unsafe_existing_non_socket_and_symlink() {
     std::os::unix::fs::symlink(root.path(), &sock).unwrap();
     assert_eq!(ipc::bind(root.path()).unwrap_err(), Failure::UnsafeStorage);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unix_ipc_shutdown_releases_socket_and_allows_restart_rebind_handoff() {
+    let root = tempfile::tempdir().unwrap();
+    let clip = Arc::new(Clip {
+        fail: false,
+        writes: Mutex::new(vec![]),
+    });
+    let pipeline = Arc::new(Pipeline::new(
+        Arc::new(Capture::ok()),
+        Arc::new(StaticEngine {
+            text: "before restart",
+            confidence: Some(0.95),
+        }),
+        clip.clone(),
+    ));
+
+    // Instance 1 binds and serves with a clean UnixServerHandle.
+    let listener1 = ipc::bind(root.path()).unwrap();
+    let (tx1, rx1) = tokio::sync::oneshot::channel();
+    let mut handle1 = ipc::UnixServerHandle::new(tx1, root.path());
+    let task1 = tokio::spawn(ipc::serve_with_shutdown(
+        listener1,
+        Arc::new(Handler(pipeline.clone())),
+        rx1,
+    ));
+
+    let p = root.path().to_owned();
+    let out1 = tokio::task::spawn_blocking(move || run_client(&p))
+        .await
+        .unwrap();
+    assert_eq!(out1.status, Status::Copied);
+
+    // Self-update restart shutdown: signal server, remove owned socket, await loop exit.
+    handle1.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(2), task1)
+        .await
+        .expect("unix ipc server must exit promptly on shutdown")
+        .unwrap();
+    assert!(!root.path().join("cli.sock").exists());
+
+    // Replacement instance 2 rebinds immediately on the same profile dir and serves.
+    let listener2 = ipc::bind(root.path()).unwrap();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    let mut handle2 = ipc::UnixServerHandle::new(tx2, root.path());
+    let task2 = tokio::spawn(ipc::serve_with_shutdown(
+        listener2,
+        Arc::new(Handler(pipeline)),
+        rx2,
+    ));
+
+    let p = root.path().to_owned();
+    let out2 = tokio::task::spawn_blocking(move || run_client(&p))
+        .await
+        .unwrap();
+    assert_eq!(out2.status, Status::Copied);
+
+    handle2.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(2), task2)
+        .await
+        .expect("replacement unix ipc server must exit promptly")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipc_blocks_capture_only_during_install_swap_and_allows_during_download() {
+    use clipocr::update::{HttpResponse, TransportError, UpdateManager, UpdateTransport};
+
+    struct OneRelease;
+    impl UpdateTransport for OneRelease {
+        fn get(
+            &self,
+            _url: &str,
+            _timeout: std::time::Duration,
+            _max_body: usize,
+        ) -> Result<HttpResponse, TransportError> {
+            Ok(HttpResponse {
+                status: 200,
+                location: None,
+                retry_after: None,
+                body: br#"{"version":"0.7.0","notes_url":"https://github.com/cortexuvula/clip-ocr/releases/tag/v0.7.0"}"#
+                    .to_vec(),
+            })
+        }
+    }
+
+    struct UpdateAwareHandler {
+        pipeline: Arc<Pipeline>,
+        update: Arc<UpdateManager>,
+    }
+
+    #[async_trait]
+    impl ipc::RequestHandler for UpdateAwareHandler {
+        async fn capture(&self) -> Outcome {
+            if self.update.is_applying_install() {
+                return Outcome::new(Status::InProgress);
+            }
+            let options = RecognizeOptions::new("en-US");
+            self.pipeline.run_with_options(&options, false, &()).await
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let clip = Arc::new(Clip {
+        fail: false,
+        writes: Mutex::new(vec![]),
+    });
+    let pipeline = Arc::new(Pipeline::new(
+        Arc::new(Capture::ok()),
+        Arc::new(StaticEngine {
+            text: "ocr text",
+            confidence: Some(0.95),
+        }),
+        clip.clone(),
+    ));
+    let update = Arc::new(UpdateManager::with_version(
+        Arc::new(OneRelease),
+        true,
+        "0.6.0",
+    ));
+    update.request_manual();
+    let check_lease = update.tick(std::time::Instant::now(), false).unwrap();
+    update.run_check(&check_lease, std::time::SystemTime::UNIX_EPOCH);
+    drop(check_lease);
+
+    let (install_lease, _cancel_rx) = update.begin_download("0.7.0".into()).unwrap();
+    let mut server = TestServer::start(
+        root.path(),
+        Arc::new(UpdateAwareHandler {
+            pipeline,
+            update: update.clone(),
+        }),
+    );
+
+    // During Downloading: CLI --capture-ocr MUST succeed.
+    let p = root.path().to_owned();
+    let during_download = tokio::task::spawn_blocking(move || run_client(&p))
+        .await
+        .unwrap();
+    assert_eq!(during_download.status, Status::Copied);
+    assert_eq!(clip.writes.lock().unwrap().len(), 1);
+
+    // Transition to Installing: CLI --capture-ocr MUST return InProgress (exit 5) without touching clipboard.
+    assert!(update.begin_install(&install_lease, "0.7.0".into()));
+    let p = root.path().to_owned();
+    let during_install = tokio::task::spawn_blocking(move || run_client(&p))
+        .await
+        .unwrap();
+    assert_eq!(during_install.status, Status::InProgress);
+    assert_eq!(during_install.exit_code(), 5);
+    assert_eq!(clip.writes.lock().unwrap().len(), 1);
+
+    // After install failure recovery: CLI --capture-ocr succeeds again.
+    update.fail_install(&install_lease, clipocr::update::CheckReason::InstallFailed);
+    drop(install_lease);
+    let p = root.path().to_owned();
+    let after_fail = tokio::task::spawn_blocking(move || run_client(&p))
+        .await
+        .unwrap();
+    assert_eq!(after_fail.status, Status::Copied);
+    assert_eq!(clip.writes.lock().unwrap().len(), 2);
+
+    server.shutdown().await;
+}

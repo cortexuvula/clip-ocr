@@ -1,25 +1,28 @@
-//! Consented update CHECK — not an updater.
+//! Consented update check and user-confirmed signed self-update state machine.
 //!
-//! One HTTPS GET to a fixed GitHub endpoint, triggered by the tray action
-//! or (opt-in, default OFF) at most once per 24h in the background. No
-//! download, no install, no restart automation: on a newer version the app
-//! shows it and, on the user's click, opens the release page in a browser.
+//! Update checks perform a single HTTPS GET to a fixed GitHub endpoint,
+//! triggered by the tray/Settings action or (opt-in, default OFF) at most once
+//! per 24h in the background. When a newer version is available, the user can
+//! review release notes in a browser or confirm an in-app Ed25519-signed
+//! download, install, and restart (supported on macOS `.app`, Windows x64, and
+//! Linux x64 AppImage; other installations open the release page instead).
 //!
 //! Hard constraints encoded here:
 //! - Fixed endpoint, never runtime-configurable.
 //! - Redirects are handled MANUALLY and each hop must stay on the
 //!   allowlisted hosts over HTTPS (GitHub serves release assets via signed
 //!   CDN URLs — that is why the CDN hosts are on the list at all).
-//! - Bounded response body, hard timeout — the transport enforces both.
+//! - Bounded response body, hard per-hop and overall timeouts.
 //! - Every failure maps to a fixed typed reason; a failure is NEVER
 //!   reported as "up to date".
-//! - The request carries nothing but the GET: no User-Agent identifying
-//!   the version, no version/platform/install-id in query or headers.
+//! - The check request carries no install-id, version, or platform telemetry.
 //!
-//! Network access lives only in [`UreqTransport`] (Rust side, called from
-//! the resident). The webview/UI never gains HTTP capability; it only
-//! reads passive state and sets a "please check" flag.
+//! Network access lives only on the Rust side (`UreqTransport` for checks and
+//! hardened `tauri-plugin-updater` for confirmed installs). The webview/UI
+//! never gains direct HTTP capability; it only reads passive `UpdateView`
+//! snapshots and invokes typed commands.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,10 +32,24 @@ use crate::core::InFlightGuard;
 
 pub const ENDPOINT: &str =
     "https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json";
-/// Hard cap on the manifest body. The real payload is < 200 bytes.
-pub const MAX_BODY_BYTES: usize = 8 * 1024;
-/// Per-request hard timeout (connect + read, whole GET).
+/// Hard cap on the manifest body (unified multi-platform Tauri `latest.json`
+/// with Ed25519 signatures and release notes is ~3–5 KiB today; 32 KiB leaves
+/// ample headroom while bounding memory strictly).
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
+/// Per-hop hard timeout (connect + read) for update checks.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Overall wall-clock timeout across all redirect hops of one update check.
+pub const CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Download transport connect timeout for user-confirmed installs.
+pub const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-read stall timeout for user-confirmed artifact downloads.
+pub const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Overall wall-clock timeout for user-confirmed artifact downloads.
+pub const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Hard byte cap on downloaded update artifacts (200 MiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+/// Maximum plain-text release notes characters surfaced to Settings/dialogs.
+pub const MAX_NOTES_CHARS: usize = 1000;
 /// Automatic checks: at most one per 24h of elapsed time.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Never check sooner than this after launch.
@@ -51,12 +68,14 @@ pub const BACKOFF_LADDER: [Duration; 3] = [
 /// stretch the backoff without bound nor push `Instant` deadline
 /// arithmetic out of range ([`Cadence::due`] is checked regardless).
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// Manual redirect hops before giving up.
-const MAX_REDIRECT_HOPS: usize = 3;
+/// Manual redirect hops before giving up during manifest check.
+pub const MAX_REDIRECT_HOPS: usize = 3;
+/// Maximum allowlisted redirect hops during artifact download.
+pub const MAX_DOWNLOAD_REDIRECT_HOPS: usize = 5;
 
-/// Repository-scoped GitHub release download prefix. Any `github.com` URL
+/// Repository-scoped GitHub release download path prefix. Any `github.com` URL
 /// must stay strictly under this prefix (never arbitrary repositories).
-const GITHUB_DOWNLOAD_PREFIX: &str = "https://github.com/cortexuvula/clip-ocr/releases/download/";
+const GITHUB_DOWNLOAD_PATH_PREFIX: &str = "/cortexuvula/clip-ocr/releases/download/";
 
 /// CDN redirect hosts GitHub serves signed, expiring release assets from.
 /// Anything else — including http:// variants — is a typed failure, never followed.
@@ -64,6 +83,22 @@ const CDN_REDIRECT_HOSTS: [&str; 2] = [
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+
+/// Which pipeline phase produced a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailurePhase {
+    Check,
+    Install,
+}
+
+impl FailurePhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FailurePhase::Check => "check",
+            FailurePhase::Install => "install",
+        }
+    }
+}
 
 /// Fixed failure reasons (UI copy, exactly these labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +111,8 @@ pub enum CheckReason {
     DownloadFailed,
     VerificationFailed,
     InstallFailed,
+    ElevationCancelled,
+    BackupNotRestored,
 }
 
 impl CheckReason {
@@ -89,6 +126,25 @@ impl CheckReason {
             CheckReason::DownloadFailed => "Update download failed",
             CheckReason::VerificationFailed => "Update signature verification failed",
             CheckReason::InstallFailed => "Update install failed",
+            CheckReason::ElevationCancelled => {
+                "Update install cancelled (permission prompt dismissed)"
+            }
+            CheckReason::BackupNotRestored => "Update install failed — previous app kept as backup",
+        }
+    }
+
+    pub fn phase(&self) -> FailurePhase {
+        match self {
+            CheckReason::Offline
+            | CheckReason::Connection
+            | CheckReason::Tls
+            | CheckReason::Unavailable
+            | CheckReason::RateLimited => FailurePhase::Check,
+            CheckReason::DownloadFailed
+            | CheckReason::VerificationFailed
+            | CheckReason::InstallFailed
+            | CheckReason::ElevationCancelled
+            | CheckReason::BackupNotRestored => FailurePhase::Install,
         }
     }
 }
@@ -177,26 +233,177 @@ pub fn is_canonical_release_url(url: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
+/// Validated release metadata discovered by an update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableRelease {
+    pub version: String,
+    pub notes_url: String,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+    /// True when the manifest's `platforms` table includes an artifact matching
+    /// the current OS/architecture target.
+    pub has_platform_artifact: bool,
+    /// Validated raw JSON manifest for `tauri_plugin_updater::Updater::restore_update`.
+    pub raw_manifest: Option<serde_json::Value>,
+}
+
 /// Parsed-and-validated manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
     UpToDate { latest: String },
-    Available { latest: String, notes_url: String },
+    Available(Box<AvailableRelease>),
+}
+
+/// Updater target keys matching `tauri-plugin-updater` for the current build.
+pub fn current_updater_targets() -> &'static [&'static str] {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        &["darwin-aarch64-app", "darwin-aarch64"]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        &["darwin-x86_64-app", "darwin-x86_64"]
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        &[
+            "windows-x86_64-nsis",
+            "windows-x86_64-msi",
+            "windows-x86_64",
+        ]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        &["linux-x86_64-appimage", "linux-x86_64"]
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+    )))]
+    {
+        &[]
+    }
+}
+
+fn contains_encoded_traversal_or_slash(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("..")
+        || lower.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%5c")
+        || lower.contains("%2f")
+}
+
+fn parse_strict_https_url(raw: &str) -> Option<url::Url> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Strict validator for `platforms.*.url` inside `latest.json`: MUST be an
+/// HTTPS URL on `github.com` scoped strictly to
+/// `/cortexuvula/clip-ocr/releases/download/v{version}/<asset>` with no query,
+/// fragment, or path traversal (raw or percent-encoded).
+pub fn is_allowed_manifest_asset_url(url_str: &str, version: &str) -> bool {
+    if parse_version(version).is_none() {
+        return false;
+    }
+    let Some(parsed) = parse_strict_https_url(url_str) else {
+        return false;
+    };
+    if parsed.host_str() != Some("github.com")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    // Check raw path before normalization too, so `v0.5.0/../evil` or `%2e%2e`
+    // is never normalized into a valid path by the URL parser.
+    let expected_raw_prefix = format!("https://github.com{GITHUB_DOWNLOAD_PATH_PREFIX}v{version}/");
+    let Some(raw_rest) = url_str.strip_prefix(&expected_raw_prefix) else {
+        return false;
+    };
+    if raw_rest.is_empty()
+        || raw_rest.starts_with('/')
+        || raw_rest.contains('/')
+        || contains_encoded_traversal_or_slash(raw_rest)
+    {
+        return false;
+    }
+    let expected_path_prefix = format!("{GITHUB_DOWNLOAD_PATH_PREFIX}v{version}/");
+    parsed
+        .path()
+        .strip_prefix(&expected_path_prefix)
+        .is_some_and(|file| !file.is_empty() && !file.contains('/') && file != "." && file != "..")
 }
 
 /// Is `url` an HTTPS URL under ClipOCR's GitHub releases download path or one
-/// of the allowlisted GitHub release CDN hosts?
-pub fn is_allowed_download_url(url: &str) -> bool {
-    if let Some(rest) = url.strip_prefix(GITHUB_DOWNLOAD_PREFIX) {
-        return !rest.is_empty()
-            && !rest.contains("..")
-            && !rest.contains('\\')
-            && !rest.starts_with('/');
-    }
-    if let Some(rest) = url.strip_prefix("https://") {
-        if let Some((host, path)) = rest.split_once('/') {
-            return CDN_REDIRECT_HOSTS.contains(&host) && !path.is_empty();
+/// of the allowlisted GitHub release CDN hosts? Used for redirect validation
+/// in both update checks and `tauri-plugin-updater` downloads.
+pub fn is_allowed_download_url(url_str: &str) -> bool {
+    let Some(parsed) = parse_strict_https_url(url_str) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host == "github.com" {
+        let expected_raw_prefix = format!("https://github.com{GITHUB_DOWNLOAD_PATH_PREFIX}");
+        let Some(raw_after_host) = url_str.strip_prefix(&expected_raw_prefix) else {
+            return false;
+        };
+        let raw_path_tail = raw_after_host.split(['?', '#']).next().unwrap_or("");
+        if raw_path_tail.is_empty()
+            || raw_path_tail.starts_with('/')
+            || contains_encoded_traversal_or_slash(raw_path_tail)
+        {
+            return false;
         }
+        return parsed
+            .path()
+            .strip_prefix(GITHUB_DOWNLOAD_PATH_PREFIX)
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && !rest.starts_with('/')
+                    && rest.split('/').all(|seg| seg != "." && seg != "..")
+            });
+    }
+    if CDN_REDIRECT_HOSTS.contains(&host) {
+        let Some(after_scheme) = url_str.strip_prefix("https://") else {
+            return false;
+        };
+        let Some((raw_authority, raw_after_host)) = after_scheme.split_once('/') else {
+            return false;
+        };
+        if raw_authority != host {
+            return false;
+        }
+        let raw_path_tail = raw_after_host.split(['?', '#']).next().unwrap_or("");
+        if raw_path_tail.is_empty() || contains_encoded_traversal_or_slash(raw_path_tail) {
+            return false;
+        }
+        let path = parsed.path();
+        if path.len() <= 1 || contains_encoded_traversal_or_slash(path) {
+            return false;
+        }
+        return path.split('/').all(|seg| seg != "." && seg != "..");
     }
     false
 }
@@ -209,6 +416,41 @@ fn validate_redirect(location: &str) -> Result<String, CheckReason> {
         return Ok(location.to_owned());
     }
     Err(CheckReason::Unavailable)
+}
+
+/// Sanitize release notes into bounded plain text (`<= MAX_NOTES_CHARS` chars)
+/// stripped of control characters.
+pub fn sanitize_notes(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    if count <= MAX_NOTES_CHARS {
+        Some(trimmed.to_owned())
+    } else {
+        let mut truncated: String = trimmed.chars().take(MAX_NOTES_CHARS - 1).collect();
+        while truncated.ends_with(char::is_whitespace) {
+            truncated.pop();
+        }
+        truncated.push('…');
+        Some(truncated)
+    }
+}
+
+fn sanitize_pub_date(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Parse and validate the manifest body (both the legacy `{version, notes_url}`
@@ -231,10 +473,8 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
         version: String,
         notes_url: String,
         #[serde(default)]
-        #[allow(dead_code)]
         notes: Option<String>,
         #[serde(default)]
-        #[allow(dead_code)]
         pub_date: Option<String>,
         #[serde(default)]
         platforms: Option<std::collections::BTreeMap<String, PlatformArtifact>>,
@@ -250,18 +490,35 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
     if !is_canonical_release_url(&manifest.notes_url) || manifest.notes_url != expected_notes_url {
         return Err(CheckReason::Unavailable);
     }
+    let mut has_platform_artifact = false;
     if let Some(platforms) = &manifest.platforms {
         for artifact in platforms.values() {
-            if artifact.signature.trim().is_empty() || !is_allowed_download_url(&artifact.url) {
+            if artifact.signature.trim().is_empty()
+                || !is_allowed_manifest_asset_url(&artifact.url, &manifest.version)
+            {
                 return Err(CheckReason::Unavailable);
             }
         }
+        has_platform_artifact = current_updater_targets()
+            .iter()
+            .any(|target| platforms.contains_key(*target));
     }
     match is_newer(&manifest.version, current_version) {
-        Some(true) => Ok(CheckOutcome::Available {
-            latest: manifest.version,
-            notes_url: manifest.notes_url,
-        }),
+        Some(true) => {
+            let raw_manifest = if manifest.platforms.is_some() {
+                serde_json::from_slice::<serde_json::Value>(body).ok()
+            } else {
+                None
+            };
+            Ok(CheckOutcome::Available(Box::new(AvailableRelease {
+                version: manifest.version,
+                notes_url: manifest.notes_url,
+                notes: sanitize_notes(manifest.notes),
+                pub_date: sanitize_pub_date(manifest.pub_date),
+                has_platform_artifact,
+                raw_manifest,
+            })))
+        }
         Some(false) => Ok(CheckOutcome::UpToDate {
             latest: manifest.version,
         }),
@@ -270,16 +527,24 @@ fn parse_manifest(body: &[u8], current_version: &str) -> Result<CheckOutcome, Ch
 }
 
 /// One complete check: manual redirect handling across allowlisted hosts,
-/// bounded body, typed failure for everything else. `Retry-After` (429) is
-/// surfaced for the backoff override.
+/// bounded body, overall deadline across hops, typed failure for everything
+/// else. `Retry-After` (429) is surfaced for the backoff override.
 pub fn check_once(
     transport: &dyn UpdateTransport,
     current_version: &str,
 ) -> Result<CheckOutcome, (CheckReason, Option<Duration>)> {
     let mut url = ENDPOINT.to_owned();
+    let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
     for hop in 0..=MAX_REDIRECT_HOPS {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err((CheckReason::Connection, None));
+        };
+        if remaining.is_zero() {
+            return Err((CheckReason::Connection, None));
+        }
+        let hop_timeout = REQUEST_TIMEOUT.min(remaining);
         let resp = transport
-            .get(&url, REQUEST_TIMEOUT, MAX_BODY_BYTES)
+            .get(&url, hop_timeout, MAX_BODY_BYTES)
             .map_err(|e| (from_transport(e), None))?;
         match resp.status {
             200 => {
@@ -405,6 +670,8 @@ pub enum UpdateStatus {
     Downloading {
         latest: String,
         percent: Option<u8>,
+        downloaded_bytes: Option<u64>,
+        total_bytes: Option<u64>,
     },
     Installing {
         latest: String,
@@ -426,21 +693,46 @@ impl UpdateStatus {
             UpdateStatus::Downloading {
                 latest,
                 percent: Some(pct),
+                ..
             } => format!("Downloading v{latest}… {pct}%"),
             UpdateStatus::Downloading {
                 latest,
                 percent: None,
+                ..
             } => format!("Downloading v{latest}…"),
             UpdateStatus::Installing { latest } => format!("Installing v{latest}…"),
-            UpdateStatus::Failed {
-                reason:
-                    CheckReason::DownloadFailed
-                    | CheckReason::VerificationFailed
-                    | CheckReason::InstallFailed,
-            } => "Updates: Update failed".into(),
+            UpdateStatus::Failed { reason } if reason.phase() == FailurePhase::Install => {
+                "Updates: Update failed".into()
+            }
             UpdateStatus::Failed { .. } => "Updates: Check failed".into(),
         }
     }
+}
+
+/// Atomic snapshot of [`UpdateManager`] state for constructing `UpdateView`.
+#[derive(Debug, Clone)]
+pub struct UpdateSnapshot {
+    pub seq: u64,
+    pub enabled: bool,
+    pub status: UpdateStatus,
+    pub available: Option<AvailableRelease>,
+    pub last_checked_iso: Option<String>,
+    pub pending_manual: bool,
+    pub can_install: bool,
+    pub can_cancel: bool,
+}
+
+/// Outcome of a manual check request from Settings/tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualRequestOutcome {
+    /// Queued and ready to start immediately.
+    Queued,
+    /// Queued, waiting for an active capture or confirmation dialog to finish.
+    Deferred,
+    /// Ignored because a check started within [`MANUAL_REQUEST_WINDOW`].
+    Throttled { retry_after_secs: u32 },
+    /// A check, download, or install is already running.
+    Busy,
 }
 
 /// Strictly local cadence timestamps persisted across restarts. Contains ONLY
@@ -499,7 +791,12 @@ fn save_persisted_cadence(path: &Path, state: &PersistedCadence) {
         return;
     }
     drop(file);
-    let _ = std::fs::rename(&tmp, path);
+    if std::fs::rename(&tmp, path).is_ok() {
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 }
 
 fn persisted_not_before(
@@ -529,11 +826,19 @@ fn persisted_not_before(
         .flatten()
 }
 
+struct DownloadCancelHandle {
+    tx: tokio::sync::oneshot::Sender<()>,
+    cancelled: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
+}
+
 struct ManagerInner {
+    seq: u64,
     enabled: bool,
     status: UpdateStatus,
-    notes_url: Option<String>,
+    available: Option<AvailableRelease>,
     last_success: Option<String>,
+    last_success_iso: Option<String>,
     last_success_epoch: Option<u64>,
     cadence: Cadence,
     /// Earliest instant an automatic check may run based on persisted local
@@ -545,18 +850,28 @@ struct ManagerInner {
     /// When the last check STARTED. Re-arming a manual request inside
     /// this window is ignored, so a webview tight loop becomes a trickle.
     last_started: Option<Instant>,
+    /// Active cancellation handle while `status` is `Downloading`.
+    download_cancel: Option<DownloadCancelHandle>,
+}
+
+impl ManagerInner {
+    fn bump_seq(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+    }
 }
 
 /// A manual check request inside this window of the last started check is
 /// ignored (anti-spam for repeated UI requests).
 pub const MANUAL_REQUEST_WINDOW: Duration = Duration::from_secs(30);
 
-/// Resident-side manager. The check itself is single-flighted through the
+/// Resident-side manager. Checks and installs are single-flighted through the
 /// SAME [`InFlightGuard`] machinery the capture pipeline uses.
 pub struct UpdateManager {
     inner: Arc<Mutex<ManagerInner>>,
     /// In-flight flag for the CHECK (not the capture).
     check_flag: Arc<AtomicBool>,
+    /// In-flight flag for an active download/install.
+    install_flag: Arc<AtomicBool>,
     /// True while the native update confirmation dialog is open; suppresses
     /// concurrent ticks so `Available` cannot transition while awaiting user confirmation.
     prompt_flag: Arc<AtomicBool>,
@@ -576,14 +891,16 @@ impl UpdateManager {
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ManagerInner {
+                seq: 1,
                 enabled,
                 status: if enabled {
                     UpdateStatus::NotChecked
                 } else {
                     UpdateStatus::Off
                 },
-                notes_url: None,
+                available: None,
                 last_success: None,
+                last_success_iso: None,
                 last_success_epoch: None,
                 cadence: Cadence {
                     launch: Instant::now(),
@@ -597,8 +914,10 @@ impl UpdateManager {
                 state_path: None,
                 pending_manual: false,
                 last_started: None,
+                download_cancel: None,
             })),
             check_flag: Arc::new(AtomicBool::new(false)),
+            install_flag: Arc::new(AtomicBool::new(false)),
             prompt_flag: Arc::new(AtomicBool::new(false)),
             transport,
             current_version,
@@ -627,9 +946,10 @@ impl UpdateManager {
                     .unwrap_or(0);
                 if let Some(epoch) = persisted.last_success_epoch {
                     if epoch > 0 && epoch <= now_epoch {
+                        let ts = UNIX_EPOCH + Duration::from_secs(epoch);
                         inner.last_success_epoch = Some(epoch);
-                        inner.last_success =
-                            Some(format_utc(UNIX_EPOCH + Duration::from_secs(epoch)));
+                        inner.last_success = Some(format_utc(ts));
+                        inner.last_success_iso = Some(format_utc_iso(ts));
                     }
                 }
                 inner.persisted_not_before = persisted_not_before(&persisted, now_epoch, now_inst);
@@ -640,6 +960,7 @@ impl UpdateManager {
 
     pub fn set_enabled(&self, enabled: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = inner.enabled != enabled;
         inner.enabled = enabled;
         // Move between Off and NotChecked when nothing has been observed yet;
         // a known result stays visible (it is still true information).
@@ -647,6 +968,9 @@ impl UpdateManager {
             inner.status = UpdateStatus::NotChecked;
         } else if !enabled && inner.status == UpdateStatus::NotChecked {
             inner.status = UpdateStatus::Off;
+        }
+        if changed {
+            inner.bump_seq();
         }
     }
 
@@ -657,72 +981,190 @@ impl UpdateManager {
         InFlightGuard::acquire(&self.prompt_flag)
     }
 
-    /// User asked for a check (tray / Settings). The network request is
-    /// still made only by the resident tick — never from the UI command.
-    /// Re-requests within [`MANUAL_REQUEST_WINDOW`] of the last started
-    /// check (or while an update download/install is in flight) are ignored.
-    pub fn request_manual(&self) {
+    /// User asked for a check (tray / Settings). Returns a typed outcome so
+    /// the UI can distinguish started vs deferred vs throttled vs busy.
+    pub fn request_manual_checked(&self, now: Instant, capture_busy: bool) -> ManualRequestOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            inner.status,
-            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
-        ) {
-            return;
+        if self.check_flag.load(Ordering::SeqCst)
+            || matches!(
+                inner.status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. }
+            )
+        {
+            return ManualRequestOutcome::Busy;
         }
         if let Some(t) = inner.last_started {
-            if t.elapsed() < MANUAL_REQUEST_WINDOW {
-                return; // a check just ran; ignore the re-arm
+            let elapsed = now.saturating_duration_since(t);
+            if elapsed < MANUAL_REQUEST_WINDOW {
+                let rem = MANUAL_REQUEST_WINDOW - elapsed;
+                let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                return ManualRequestOutcome::Throttled {
+                    retry_after_secs: u32::try_from(secs.max(1)).unwrap_or(30),
+                };
             }
         }
         inner.pending_manual = true;
+        inner.bump_seq();
+        if capture_busy || self.prompt_flag.load(Ordering::SeqCst) {
+            ManualRequestOutcome::Deferred
+        } else {
+            ManualRequestOutcome::Queued
+        }
     }
 
-    /// Begin a user-confirmed download. Transitions `Available { latest }` ->
-    /// `Downloading { latest, percent: None }`; returns `false` if an install
-    /// is already in progress, no update is currently `Available`, or `latest`
-    /// does not match the currently available version.
-    pub fn begin_download(&self, latest: String) -> bool {
+    /// Convenience wrapper for callers that only need to queue a manual check.
+    pub fn request_manual(&self) {
+        let _ = self.request_manual_checked(Instant::now(), false);
+    }
+
+    /// Begin a user-confirmed download. Allowed from `Available { latest }` or
+    /// `Failed { reason }` (install phase) when `available` matches `latest`.
+    /// Returns an RAII [`InstallLease`] (recovering on panic/early drop) plus a
+    /// cancellation receiver triggered by [`Self::cancel_download`].
+    pub fn begin_download(
+        &self,
+        latest: String,
+    ) -> Option<(InstallLease, tokio::sync::oneshot::Receiver<()>)> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &inner.status {
-            UpdateStatus::Available { latest: current } if *current == latest => {}
-            _ => return false,
+        let allowed = match &inner.status {
+            UpdateStatus::Available { latest: current } => *current == latest,
+            UpdateStatus::Failed { reason } if reason.phase() == FailurePhase::Install => inner
+                .available
+                .as_ref()
+                .is_some_and(|a| a.version == latest),
+            _ => false,
+        };
+        if !allowed {
+            return None;
         }
+        let guard = InFlightGuard::acquire(&self.install_flag)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
         inner.pending_manual = false;
+        inner.download_cancel = Some(DownloadCancelHandle {
+            tx,
+            cancelled: cancelled.clone(),
+            completed: completed.clone(),
+        });
         inner.status = UpdateStatus::Downloading {
             latest,
             percent: None,
+            downloaded_bytes: Some(0),
+            total_bytes: None,
         };
+        inner.bump_seq();
+        Some((
+            InstallLease {
+                inner: self.inner.clone(),
+                completed,
+                cancelled,
+                on_abnormal_drop: None,
+                _guard: guard,
+            },
+            rx,
+        ))
+    }
+
+    /// Cancel an active download (never allowed once `Installing` begins).
+    /// Reverts `Downloading` -> `Available` while preserving release metadata.
+    pub fn cancel_download(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = match &inner.status {
+            UpdateStatus::Downloading { latest, .. } => latest.clone(),
+            _ => return false,
+        };
+        if let Some(handle) = inner.download_cancel.take() {
+            handle.cancelled.store(true, Ordering::SeqCst);
+            handle.completed.store(true, Ordering::SeqCst);
+            let _ = handle.tx.send(());
+        }
+        inner.status = UpdateStatus::Available { latest };
+        inner.bump_seq();
         true
     }
 
-    /// Update download progress percentage (`0..=100`) while in `Downloading`.
-    pub fn set_download_progress(&self, latest: &str, percent: Option<u8>) {
+    /// Update download progress percentage (`0..=100`) and byte counters while
+    /// in `Downloading`.
+    pub fn set_download_progress(
+        &self,
+        latest: &str,
+        percent: Option<u8>,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let UpdateStatus::Downloading {
             latest: cur,
             percent: cur_pct,
+            downloaded_bytes: cur_dl,
+            total_bytes: cur_total,
         } = &mut inner.status
         {
             if cur == latest {
                 *cur_pct = percent.map(|p| p.min(100));
+                *cur_dl = Some(downloaded_bytes);
+                *cur_total = total_bytes;
+                inner.bump_seq();
             }
         }
     }
 
-    /// Transition to `Installing { latest }` after download and Ed25519
-    /// signature verification succeed.
-    pub fn begin_install(&self, latest: String) {
+    /// Transition `Downloading` -> `Installing` AFTER download and Ed25519
+    /// signature verification succeed. Clears the cancellation handle so the
+    /// disk swap cannot be interrupted. Returns `false` if cancelled first.
+    pub fn begin_install(&self, lease: &InstallLease, latest: String) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.is_cancelled() {
+            return false;
+        }
+        match &inner.status {
+            UpdateStatus::Downloading { latest: cur, .. } if *cur == latest => {}
+            _ => return false,
+        }
+        inner.download_cancel = None;
         inner.status = UpdateStatus::Installing { latest };
+        inner.bump_seq();
+        true
     }
 
     /// Record a download, signature-verification, or installation failure.
-    pub fn fail_install(&self, reason: CheckReason) {
+    /// Preserves `available` release metadata and clears `last_started` so the
+    /// user can retry immediately without hitting the 30s manual check window.
+    /// Returns `false` without mutating state if the download was already
+    /// cancelled by the user (preventing a cancel-vs-failure race from
+    /// clobbering `Available` into `Failed`).
+    pub fn fail_install(&self, lease: &InstallLease, reason: CheckReason) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.is_cancelled() {
+            lease.mark_completed();
+            return false;
+        }
+        lease.mark_completed();
+        inner.download_cancel = None;
+        inner.last_started = None;
         inner.status = UpdateStatus::Failed { reason };
+        inner.bump_seq();
+        true
     }
 
-    /// True while a signed self-update is downloading or installing.
+    /// True while a signed self-update is downloading (cancellable; captures
+    /// and explicit Quit remain allowed).
+    pub fn is_downloading(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(inner.status, UpdateStatus::Downloading { .. })
+    }
+
+    /// True ONLY during the non-cancellable install swap (`Installing`), when
+    /// captures and user Quit must be blocked.
+    pub fn is_applying_install(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(inner.status, UpdateStatus::Installing { .. })
+    }
+
+    /// True while a signed self-update is either downloading or installing.
     pub fn is_installing(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         matches!(
@@ -732,19 +1174,72 @@ impl UpdateManager {
     }
 
     /// Whether in-app signed self-update & restart is supported for the
-    /// current platform/packaging (macOS, Windows, and Linux AppImage).
+    /// current platform/packaging (macOS writable `.app` bundle not under
+    /// Gatekeeper AppTranslocation, Windows x64, and Linux x64 AppImage).
     pub fn self_update_supported() -> bool {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let exe = std::env::current_exe().ok();
+        let appimage = std::env::var_os("APPIMAGE");
+        Self::self_update_supported_for(exe.as_deref(), appimage.as_deref(), |dir| {
+            !is_readonly_mount(dir)
+        })
+    }
+
+    fn self_update_supported_for(
+        exe_path: Option<&Path>,
+        appimage_env: Option<&OsStr>,
+        is_writable_mount: impl FnOnce(&Path) -> bool,
+    ) -> bool {
+        #[cfg(all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
         {
+            let _ = appimage_env;
+            macos_bundle_self_update_supported(exe_path, is_writable_mount)
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            let _ = (exe_path, appimage_env, is_writable_mount);
             true
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+            let _ = (exe_path, is_writable_mount);
+            appimage_env.is_some_and(|v| !v.is_empty())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64"),
+        )))]
         {
+            let _ = (exe_path, appimage_env, is_writable_mount);
             false
+        }
+    }
+
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let base_supported = Self::self_update_supported();
+        let can_install = base_supported
+            && inner
+                .available
+                .as_ref()
+                .is_none_or(|a| a.has_platform_artifact);
+        let can_cancel = matches!(inner.status, UpdateStatus::Downloading { .. })
+            && inner.download_cancel.is_some();
+        UpdateSnapshot {
+            seq: inner.seq,
+            enabled: inner.enabled,
+            status: inner.status.clone(),
+            available: inner.available.clone(),
+            last_checked_iso: inner.last_success_iso.clone(),
+            pending_manual: inner.pending_manual,
+            can_install,
+            can_cancel,
         }
     }
 
@@ -756,12 +1251,21 @@ impl UpdateManager {
             .clone()
     }
 
+    pub fn available(&self) -> Option<AvailableRelease> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available
+            .clone()
+    }
+
     pub fn notes_url(&self) -> Option<String> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .notes_url
-            .clone()
+            .available
+            .as_ref()
+            .map(|a| a.notes_url.clone())
     }
 
     pub fn last_success(&self) -> Option<String> {
@@ -827,8 +1331,10 @@ impl UpdateManager {
         inner.pending_manual = false;
         inner.last_started = Some(now);
         inner.status = UpdateStatus::Checking;
+        inner.bump_seq();
         Some(CheckLease {
             inner: self.inner.clone(),
+            manual,
             completed: AtomicBool::new(false),
             _guard: guard,
         })
@@ -836,6 +1342,8 @@ impl UpdateManager {
 
     /// Run the check (blocking thread, holding the [`CheckLease`]).
     /// Records the outcome; a failure is never recorded as up to date.
+    /// Background check failures preserve any already-known `Available` release
+    /// so transient offline blips do not discard a pending update notice.
     pub fn run_check(&self, lease: &CheckLease, now_utc: SystemTime) {
         let result = check_once(self.transport.as_ref(), self.current_version);
         let now_epoch = now_utc
@@ -851,8 +1359,9 @@ impl UpdateManager {
             let persisted = match result {
                 Ok(CheckOutcome::UpToDate { latest }) => {
                     inner.status = UpdateStatus::UpToDate { latest };
-                    inner.notes_url = None;
+                    inner.available = None;
                     inner.last_success = Some(format_utc(now_utc));
+                    inner.last_success_iso = Some(format_utc_iso(now_utc));
                     inner.last_success_epoch = Some(now_epoch);
                     inner.cadence.last_success = Some(attempt);
                     inner.cadence.last_attempt = Some(attempt);
@@ -863,10 +1372,13 @@ impl UpdateManager {
                         backoff_until_epoch: None,
                     }
                 }
-                Ok(CheckOutcome::Available { latest, notes_url }) => {
-                    inner.status = UpdateStatus::Available { latest };
-                    inner.notes_url = Some(notes_url);
+                Ok(CheckOutcome::Available(release)) => {
+                    inner.status = UpdateStatus::Available {
+                        latest: release.version.clone(),
+                    };
+                    inner.available = Some(*release);
                     inner.last_success = Some(format_utc(now_utc));
+                    inner.last_success_iso = Some(format_utc_iso(now_utc));
                     inner.last_success_epoch = Some(now_epoch);
                     inner.cadence.last_success = Some(attempt);
                     inner.cadence.last_attempt = Some(attempt);
@@ -878,8 +1390,17 @@ impl UpdateManager {
                     }
                 }
                 Err((reason, retry_after)) => {
-                    inner.status = UpdateStatus::Failed { reason };
-                    inner.notes_url = None;
+                    if !lease.manual {
+                        if let Some(avail) = &inner.available {
+                            inner.status = UpdateStatus::Available {
+                                latest: avail.version.clone(),
+                            };
+                        } else {
+                            inner.status = UpdateStatus::Failed { reason };
+                        }
+                    } else {
+                        inner.status = UpdateStatus::Failed { reason };
+                    }
                     inner.cadence.last_attempt = Some(attempt);
                     inner.cadence.failures = inner.cadence.failures.saturating_add(1);
                     inner.cadence.retry_after_override =
@@ -891,6 +1412,7 @@ impl UpdateManager {
                     }
                 }
             };
+            inner.bump_seq();
             lease.completed.store(true, Ordering::SeqCst);
             inner.state_path.clone().map(|p| (p, persisted))
         };
@@ -900,13 +1422,72 @@ impl UpdateManager {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_self_update_supported(
+    exe_path: Option<&Path>,
+    is_writable_mount: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let Some(exe) = exe_path else {
+        return false;
+    };
+    if exe.to_string_lossy().contains("/AppTranslocation/") {
+        return false;
+    }
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if contents_dir.file_name() != Some(OsStr::new("Contents")) {
+        return false;
+    }
+    let Some(app_bundle) = contents_dir.parent() else {
+        return false;
+    };
+    if app_bundle.extension() != Some(OsStr::new("app")) {
+        return false;
+    }
+    let Some(parent_dir) = app_bundle.parent() else {
+        return false;
+    };
+    is_writable_mount(parent_dir)
+}
+
+#[cfg(target_os = "macos")]
+fn is_readonly_mount(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `stat` is valid writable storage.
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return true;
+    }
+    // SAFETY: `statvfs` returned 0, so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    (stat.f_flag & libc::ST_RDONLY) != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_readonly_mount(_dir: &Path) -> bool {
+    false
+}
+
 /// Ownership token proving the single-flight guard is held; dropped when
 /// the blocking check finishes. If dropped without [`UpdateManager::run_check`]
 /// completing (e.g. a panic inside the transport), recovers `UpdateManager`
-/// out of `Checking` into `Failed { Unavailable }` with backoff so the tick
-/// loop never spins.
+/// out of `Checking` into `Failed { Unavailable }` (or preserves `Available`
+/// on background checks) with backoff so the tick loop never spins.
 pub struct CheckLease {
     inner: Arc<Mutex<ManagerInner>>,
+    manual: bool,
     completed: AtomicBool,
     _guard: InFlightGuard,
 }
@@ -917,15 +1498,78 @@ impl Drop for CheckLease {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.status == UpdateStatus::Checking {
                 let attempt = Instant::now();
-                inner.status = UpdateStatus::Failed {
-                    reason: CheckReason::Unavailable,
-                };
-                inner.notes_url = None;
+                if !self.manual {
+                    if let Some(avail) = &inner.available {
+                        inner.status = UpdateStatus::Available {
+                            latest: avail.version.clone(),
+                        };
+                    } else {
+                        inner.status = UpdateStatus::Failed {
+                            reason: CheckReason::Unavailable,
+                        };
+                    }
+                } else {
+                    inner.status = UpdateStatus::Failed {
+                        reason: CheckReason::Unavailable,
+                    };
+                }
                 inner.persisted_not_before = None;
                 inner.cadence.last_attempt = Some(attempt);
                 inner.cadence.failures = inner.cadence.failures.saturating_add(1);
                 inner.cadence.retry_after_override = None;
                 inner.cadence.jitter = current_jitter();
+                inner.bump_seq();
+            }
+        }
+    }
+}
+
+/// RAII ownership token for an active download/install. If dropped without
+/// [`Self::mark_completed`] (e.g. a panic inside the spawned install task),
+/// recovers `UpdateManager` out of `Downloading`/`Installing` into
+/// `Failed { InstallFailed }`, preserves `available` metadata, clears
+/// `last_started`, and runs any registered recovery hook.
+pub struct InstallLease {
+    inner: Arc<Mutex<ManagerInner>>,
+    completed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    on_abnormal_drop: Option<Box<dyn FnOnce() + Send>>,
+    _guard: InFlightGuard,
+}
+
+impl InstallLease {
+    pub fn mark_completed(&self) {
+        self.completed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_on_abnormal_drop(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.on_abnormal_drop = Some(Box::new(hook));
+    }
+}
+
+impl Drop for InstallLease {
+    fn drop(&mut self) {
+        if !self.completed.load(Ordering::SeqCst) {
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    inner.status,
+                    UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+                ) {
+                    inner.download_cancel = None;
+                    inner.last_started = None;
+                    inner.status = UpdateStatus::Failed {
+                        reason: CheckReason::InstallFailed,
+                    };
+                    inner.bump_seq();
+                }
+            }
+            if let Some(hook) = self.on_abnormal_drop.take() {
+                hook();
             }
         }
     }
@@ -965,6 +1609,24 @@ pub fn format_utc(t: SystemTime) -> String {
         "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
         rem / 3600,
         (rem % 3600) / 60
+    )
+}
+
+/// Format epoch seconds as RFC 3339 / ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ`
+/// for reliable browser `Intl.DateTimeFormat` localization.
+pub fn format_utc_iso(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
     )
 }
 
@@ -1399,13 +2061,17 @@ mod tests {
     #[test]
     fn success_path_makes_exactly_one_request_and_reports_available() {
         let t = FakeTransport::new(vec![resp(200, ok_version("0.4.0"))]);
-        assert_eq!(
-            check_once(t.as_ref(), CURRENT),
-            Ok(CheckOutcome::Available {
-                latest: "0.4.0".into(),
-                notes_url: notes_for("0.4.0"),
-            })
-        );
+        match check_once(t.as_ref(), CURRENT) {
+            Ok(CheckOutcome::Available(rel)) => {
+                assert_eq!(rel.version, "0.4.0");
+                assert_eq!(rel.notes_url, notes_for("0.4.0"));
+                assert_eq!(rel.notes, None);
+                assert_eq!(rel.pub_date, None);
+                assert!(!rel.has_platform_artifact);
+                assert!(rel.raw_manifest.is_none());
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
         assert_eq!(t.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1496,13 +2162,13 @@ mod tests {
             hop("https://release-assets.githubusercontent.com/hop3"),
             resp(200, ok_version("0.4.0")),
         ]);
-        assert_eq!(
-            check_once(t3.as_ref(), CURRENT),
-            Ok(CheckOutcome::Available {
-                latest: "0.4.0".into(),
-                notes_url: notes_for("0.4.0"),
-            })
-        );
+        match check_once(t3.as_ref(), CURRENT) {
+            Ok(CheckOutcome::Available(rel)) => {
+                assert_eq!(rel.version, "0.4.0");
+                assert_eq!(rel.notes_url, notes_for("0.4.0"));
+            }
+            other => panic!("expected Available after 3 redirects, got {other:?}"),
+        }
         assert_eq!(t3.calls.load(Ordering::SeqCst), MAX_REDIRECT_HOPS + 1);
 
         // 4th redirect exceeds MAX_REDIRECT_HOPS -> fails closed after 4 requests.
@@ -2076,9 +2742,13 @@ mod tests {
         );
 
         // begin_download rejects mismatched version and accepts exact match.
-        assert!(!m.begin_download("0.4.0".into()));
-        assert!(!m.begin_download("0.6.0".into()));
-        assert!(m.begin_download("0.5.0".into()));
+        assert!(m.begin_download("0.4.0".into()).is_none());
+        assert!(m.begin_download("0.6.0".into()).is_none());
+        let (install_lease, _cancel_rx) = m
+            .begin_download("0.5.0".into())
+            .expect("exact version begins download");
+        install_lease.mark_completed();
+        drop(install_lease);
         drop(guard);
     }
 
@@ -2297,39 +2967,67 @@ mod tests {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu",
                     "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR_universal.app.tar.gz"
                 },
+                "darwin-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu",
+                    "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR_universal.app.tar.gz"
+                },
                 "windows-x86_64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu",
-                    "url": "https://objects.githubusercontent.com/signed/ClipOCR_0.5.0_x64-setup.exe"
+                    "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR_0.5.0_x64-setup.exe"
+                },
+                "linux-x86_64": {
+                    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu",
+                    "url": "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR_0.5.0_amd64.AppImage"
                 }
             }
         }"#;
         let t = FakeTransport::new(vec![resp(200, unified.to_vec())]);
-        assert_eq!(
-            check_once(t.as_ref(), CURRENT),
-            Ok(CheckOutcome::Available {
-                latest: "0.5.0".into(),
-                notes_url: notes_for("0.5.0"),
-            })
-        );
-
-        // Non-allowlisted platform download URL must fail closed.
-        let bad_platform = br#"{
-            "version": "0.5.0",
-            "notes": "ClipOCR v0.5.0",
-            "notes_url": "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.5.0",
-            "pub_date": "2026-12-20T18:00:00Z",
-            "platforms": {
-                "darwin-aarch64": {
-                    "signature": "dW50cnVzdGVk",
-                    "url": "https://evil.test/ClipOCR.app.tar.gz"
+        match check_once(t.as_ref(), CURRENT) {
+            Ok(CheckOutcome::Available(rel)) => {
+                assert_eq!(rel.version, "0.5.0");
+                assert_eq!(rel.notes_url, notes_for("0.5.0"));
+                assert_eq!(
+                    rel.notes.as_deref(),
+                    Some("ClipOCR v0.5.0 - see release notes on GitHub.")
+                );
+                assert_eq!(rel.pub_date.as_deref(), Some("2026-12-20T18:00:00Z"));
+                assert!(rel.raw_manifest.is_some());
+                if !current_updater_targets().is_empty() {
+                    assert!(rel.has_platform_artifact);
                 }
             }
-        }"#;
-        let t_bad = FakeTransport::new(vec![resp(200, bad_platform.to_vec())]);
-        assert_eq!(
-            check_once(t_bad.as_ref(), CURRENT),
-            Err((CheckReason::Unavailable, None))
-        );
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        // Non-allowlisted host, CDN host inside manifest, or wrong version tag must fail closed.
+        for bad_url in [
+            "https://evil.test/ClipOCR.app.tar.gz",
+            "https://objects.githubusercontent.com/signed/ClipOCR_0.5.0_x64-setup.exe",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.4.0/ClipOCR_universal.app.tar.gz",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/%2e%2e/v0.4.0/ClipOCR.tar.gz",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR.tar.gz?x=1",
+        ] {
+            let bad_platform = format!(
+                r#"{{
+                    "version": "0.5.0",
+                    "notes": "ClipOCR v0.5.0",
+                    "notes_url": "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.5.0",
+                    "pub_date": "2026-12-20T18:00:00Z",
+                    "platforms": {{
+                        "darwin-aarch64": {{
+                            "signature": "dW50cnVzdGVk",
+                            "url": "{bad_url}"
+                        }}
+                    }}
+                }}"#
+            );
+            let t_bad = FakeTransport::new(vec![resp(200, bad_platform.into_bytes())]);
+            assert_eq!(
+                check_once(t_bad.as_ref(), CURRENT),
+                Err((CheckReason::Unavailable, None)),
+                "manifest platform URL {bad_url:?} must fail closed"
+            );
+        }
     }
 
     #[test]
@@ -2347,12 +3045,22 @@ mod tests {
             "https://github.com/cortexuvula/clip-ocr/releases/download/",
             "https://github.com/cortexuvula/clip-ocr/releases/download/../evil",
             "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/../../other",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/%2e%2e/evil",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/%2E%2E/evil",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/a%5cb",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/a%2fb",
+            "https://github.com:443/cortexuvula/clip-ocr/releases/download/v0.5.0/a",
             "https://github.com/anything",
             "https://objects.githubusercontent.com",
             "https://objects.githubusercontent.com/",
+            "https://objects.githubusercontent.com/?x=1",
+            "https://objects.githubusercontent.com/%2e%2e/secret",
+            "https://objects.githubusercontent.com:8443/signed/asset",
+            "https://user:pass@objects.githubusercontent.com/signed/asset",
             "https://evil.test/asset",
             "https://github.com.evil.test/asset",
             "https://github.com@evil.test/asset",
+            "https://objects.githubusercontent.com/signed/asset\r\nEvil: 1",
             "/relative/path",
             "",
         ] {
@@ -2366,7 +3074,7 @@ mod tests {
         let m = UpdateManager::with_version(t, true, CURRENT);
 
         // Cannot start download before an update is Available.
-        assert!(!m.begin_download("0.5.0".into()));
+        assert!(m.begin_download("0.5.0".into()).is_none());
         assert!(!m.is_installing());
 
         // Discover v0.5.0 -> Available.
@@ -2383,51 +3091,71 @@ mod tests {
             }
         );
 
-        // Available -> Downloading; second concurrent begin_download returns false.
-        assert!(m.begin_download("0.5.0".into()));
-        assert!(!m.begin_download("0.5.0".into()));
+        // Available -> Downloading; second concurrent begin_download returns None.
+        let (install_lease, _cancel_rx) = m
+            .begin_download("0.5.0".into())
+            .expect("begin_download succeeds");
+        assert!(m.begin_download("0.5.0".into()).is_none());
         assert!(m.is_installing());
+        assert!(m.is_downloading());
+        assert!(!m.is_applying_install());
         assert_eq!(m.status().tray_label(), "Downloading v0.5.0…");
 
         // Progress updates clamp to 100 and ignore mismatched versions.
-        m.set_download_progress("0.9.9", Some(50));
+        m.set_download_progress("0.9.9", Some(50), 500, Some(1000));
         assert_eq!(
             m.status(),
             UpdateStatus::Downloading {
                 latest: "0.5.0".into(),
-                percent: None
+                percent: None,
+                downloaded_bytes: Some(0),
+                total_bytes: None,
             }
         );
-        m.set_download_progress("0.5.0", Some(42));
+        m.set_download_progress("0.5.0", Some(42), 420, Some(1000));
         assert_eq!(m.status().tray_label(), "Downloading v0.5.0… 42%");
-        m.set_download_progress("0.5.0", Some(150));
+        m.set_download_progress("0.5.0", Some(150), 1500, Some(1000));
         assert_eq!(
             m.status(),
             UpdateStatus::Downloading {
                 latest: "0.5.0".into(),
-                percent: Some(100)
+                percent: Some(100),
+                downloaded_bytes: Some(1500),
+                total_bytes: Some(1000),
             }
         );
 
-        // Periodic/manual ticks defer while installing.
+        // Periodic/manual ticks defer while downloading/installing.
         assert!(m
             .tick_with_jitter(Instant::now() + CHECK_INTERVAL, Duration::ZERO, false)
             .is_none());
 
         // Downloading -> Installing.
-        m.begin_install("0.5.0".into());
+        assert!(m.begin_install(&install_lease, "0.5.0".into()));
         assert!(m.is_installing());
-        assert!(!m.begin_download("0.5.0".into()));
+        assert!(!m.is_downloading());
+        assert!(m.is_applying_install());
+        // Cannot cancel once Installing has begun.
+        assert!(!m.cancel_download());
+        assert!(m.begin_download("0.5.0".into()).is_none());
         assert_eq!(m.status().tray_label(), "Installing v0.5.0…");
 
-        // Failure transitions cleanly out of installing with typed label.
-        m.fail_install(CheckReason::VerificationFailed);
+        // Failure transitions cleanly out of installing, preserves Available
+        // metadata, and allows immediate retry without 30s throttle.
+        m.fail_install(&install_lease, CheckReason::VerificationFailed);
+        drop(install_lease);
         assert!(!m.is_installing());
+        assert!(!m.is_applying_install());
         assert_eq!(
             m.status(),
             UpdateStatus::Failed {
                 reason: CheckReason::VerificationFailed
             }
+        );
+        assert_eq!(m.notes_url().as_deref(), Some(notes_for("0.5.0").as_str()));
+        assert_eq!(
+            m.available().as_ref().map(|a| a.version.as_str()),
+            Some("0.5.0")
         );
         assert_eq!(
             CheckReason::VerificationFailed.label(),
@@ -2439,6 +3167,390 @@ mod tests {
         );
         assert_eq!(CheckReason::InstallFailed.label(), "Update install failed");
         assert_eq!(m.status().tray_label(), "Updates: Update failed");
+
+        // Immediate retry install from Failed (install phase) succeeds!
+        let (retry_lease, _retry_rx) = m
+            .begin_download("0.5.0".into())
+            .expect("retry install from Failed must succeed immediately");
+        assert!(m.is_downloading());
+        retry_lease.mark_completed();
+        drop(retry_lease);
+    }
+
+    #[test]
+    fn fail_install_clears_manual_throttle_and_preserves_metadata_for_recheck() {
+        let t = FakeTransport::new(vec![
+            resp(200, ok_version("0.5.0")),
+            resp(200, ok_version("0.5.0")),
+        ]);
+        let m = UpdateManager::with_version(t.clone(), true, CURRENT);
+        let now = Instant::now();
+        assert_eq!(
+            m.request_manual_checked(now, false),
+            ManualRequestOutcome::Queued
+        );
+        let lease = m.tick_with_jitter(now, Duration::ZERO, false).unwrap();
+        m.run_check(&lease, SystemTime::UNIX_EPOCH);
+        drop(lease);
+
+        // Immediately after check, manual request is throttled.
+        assert!(matches!(
+            m.request_manual_checked(now + Duration::from_secs(1), false),
+            ManualRequestOutcome::Throttled {
+                retry_after_secs: 29
+            }
+        ));
+
+        // Start download and fail it: last_started clears so manual recheck
+        // works immediately inside the 30s window.
+        let (install_lease, _rx) = m.begin_download("0.5.0".into()).unwrap();
+        m.fail_install(&install_lease, CheckReason::DownloadFailed);
+        drop(install_lease);
+        assert_eq!(
+            m.request_manual_checked(now + Duration::from_secs(2), false),
+            ManualRequestOutcome::Queued
+        );
+    }
+
+    #[test]
+    fn download_cancellation_reverts_to_available_preserving_metadata() {
+        let unified = br#"{
+            "version": "0.5.0",
+            "notes": "Fix OCR crash",
+            "notes_url": "https://github.com/cortexuvula/clip-ocr/releases/tag/v0.5.0",
+            "pub_date": "2026-12-20T18:00:00Z"
+        }"#;
+        let t = FakeTransport::new(vec![resp(200, unified.to_vec())]);
+        let m = UpdateManager::with_version(t, true, CURRENT);
+        m.request_manual();
+        let lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&lease, SystemTime::UNIX_EPOCH);
+        drop(lease);
+
+        let seq_before = m.snapshot().seq;
+        let (install_lease, mut cancel_rx) = m.begin_download("0.5.0".into()).unwrap();
+        assert!(m.snapshot().can_cancel);
+        assert!(m.cancel_download());
+        // Cancel signal fired!
+        assert!(cancel_rx.try_recv().is_ok());
+        assert!(install_lease.is_cancelled());
+        // begin_install must refuse a cancelled lease.
+        assert!(!m.begin_install(&install_lease, "0.5.0".into()));
+        // Dropping the cancelled lease must NOT turn Available into Failed.
+        drop(install_lease);
+
+        let snap = m.snapshot();
+        assert!(snap.seq > seq_before);
+        assert_eq!(
+            snap.status,
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+        assert!(!snap.can_cancel);
+        let avail = snap.available.expect("available metadata preserved");
+        assert_eq!(avail.notes.as_deref(), Some("Fix OCR crash"));
+        assert_eq!(avail.pub_date.as_deref(), Some("2026-12-20T18:00:00Z"));
+    }
+
+    #[test]
+    fn fail_install_after_cancel_download_preserves_available() {
+        let t = FakeTransport::new(vec![resp(200, ok_version("0.5.0"))]);
+        let m = UpdateManager::with_version(t, true, CURRENT);
+        m.request_manual();
+        let check_lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&check_lease, SystemTime::UNIX_EPOCH);
+        drop(check_lease);
+
+        let (install_lease, _cancel_rx) = m.begin_download("0.5.0".into()).unwrap();
+        assert!(m.cancel_download());
+        let seq_after_cancel = m.snapshot().seq;
+
+        // A racing failure after cancellation must return false and leave
+        // Available + seq untouched.
+        assert!(!m.fail_install(&install_lease, CheckReason::DownloadFailed));
+        drop(install_lease);
+
+        let snap = m.snapshot();
+        assert_eq!(snap.seq, seq_after_cancel);
+        assert_eq!(
+            snap.status,
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+        assert_eq!(m.notes_url().as_deref(), Some(notes_for("0.5.0").as_str()));
+    }
+
+    #[test]
+    fn install_lease_drop_recovers_from_panic_and_runs_hook() {
+        let t = FakeTransport::new(vec![resp(200, ok_version("0.5.0"))]);
+        let m = Arc::new(UpdateManager::with_version(t, true, CURRENT));
+        m.request_manual();
+        let check_lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&check_lease, SystemTime::UNIX_EPOCH);
+        drop(check_lease);
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let (mut install_lease, _rx) = m.begin_download("0.5.0".into()).unwrap();
+        let hook_flag = hook_ran.clone();
+        install_lease.set_on_abnormal_drop(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        });
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _lease = install_lease;
+            panic!("synthetic install panic");
+        }));
+        assert!(res.is_err());
+        assert!(hook_ran.load(Ordering::SeqCst));
+        assert!(!m.is_installing());
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Failed {
+                reason: CheckReason::InstallFailed
+            }
+        );
+        // Available metadata still intact and retryable!
+        assert_eq!(m.notes_url().as_deref(), Some(notes_for("0.5.0").as_str()));
+        let (retry_lease, _rx2) = m.begin_download("0.5.0".into()).unwrap();
+        retry_lease.mark_completed();
+    }
+
+    #[test]
+    fn background_check_failure_preserves_available_update_while_recording_backoff() {
+        let t = FakeTransport::new(vec![
+            resp(200, ok_version("0.5.0")),
+            Err(TransportError::Offline),
+        ]);
+        let m = UpdateManager::with_version(t, true, CURRENT);
+        let launch = {
+            let inner = m.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.cadence.launch
+        };
+        // First automatic check discovers v0.5.0.
+        let lease1 = m
+            .tick_with_jitter(launch + MIN_DELAY_AFTER_LAUNCH, Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&lease1, SystemTime::UNIX_EPOCH);
+        drop(lease1);
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+
+        // Next automatic check 24h later fails offline: must preserve Available
+        // + notes_url while still incrementing cadence failures for backoff.
+        let lease2 = m
+            .tick_with_jitter(
+                Instant::now() + CHECK_INTERVAL + Duration::from_secs(60),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap();
+        m.run_check(&lease2, SystemTime::UNIX_EPOCH);
+        drop(lease2);
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+        assert_eq!(m.notes_url().as_deref(), Some(notes_for("0.5.0").as_str()));
+        let inner = m.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(inner.cadence.failures, 1);
+    }
+
+    #[test]
+    fn request_manual_checked_reports_deferred_busy_and_throttled() {
+        let t = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
+        let m = UpdateManager::with_version(t, false, CURRENT);
+        let now = Instant::now();
+
+        // Capture busy -> Deferred (and pending_manual is set).
+        assert_eq!(
+            m.request_manual_checked(now, true),
+            ManualRequestOutcome::Deferred
+        );
+        assert!(m.snapshot().pending_manual);
+
+        // Start check -> Busy while in flight.
+        let lease = m.tick_with_jitter(now, Duration::ZERO, false).unwrap();
+        assert_eq!(
+            m.request_manual_checked(now, false),
+            ManualRequestOutcome::Busy
+        );
+        m.run_check(&lease, SystemTime::UNIX_EPOCH);
+        drop(lease);
+
+        // Inside 30s window -> Throttled with positive retry_after_secs.
+        match m.request_manual_checked(now + Duration::from_secs(5), false) {
+            ManualRequestOutcome::Throttled { retry_after_secs } => {
+                assert_eq!(retry_after_secs, 25);
+            }
+            other => panic!("expected Throttled, got {other:?}"),
+        }
+        // Past 30s window -> Queued.
+        assert_eq!(
+            m.request_manual_checked(now + MANUAL_REQUEST_WINDOW, false),
+            ManualRequestOutcome::Queued
+        );
+    }
+
+    #[test]
+    fn sanitize_notes_strips_control_chars_and_truncates_cleanly() {
+        assert_eq!(sanitize_notes(None), None);
+        assert_eq!(sanitize_notes(Some("   \n\t ".into())), None);
+        assert_eq!(
+            sanitize_notes(Some("Line 1\r\nLine\x00 2\x07".into())),
+            Some("Line 1\nLine 2".into())
+        );
+        let long = "a".repeat(MAX_NOTES_CHARS + 50);
+        let out = sanitize_notes(Some(long)).unwrap();
+        assert_eq!(out.chars().count(), MAX_NOTES_CHARS);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn macos_bundle_self_update_gating_checks_app_translocation_and_writable_mount() {
+        assert!(macos_bundle_self_update_supported(
+            Some(Path::new(
+                "/Applications/ClipOCR.app/Contents/MacOS/clipocr"
+            )),
+            |_| true
+        ));
+        // Read-only mounted DMG rejected.
+        assert!(!macos_bundle_self_update_supported(
+            Some(Path::new(
+                "/Volumes/ClipOCR/ClipOCR.app/Contents/MacOS/clipocr"
+            )),
+            |_| false
+        ));
+        // Gatekeeper AppTranslocation rejected.
+        assert!(!macos_bundle_self_update_supported(
+            Some(Path::new(
+                "/private/var/folders/xx/AppTranslocation/ABC/d/ClipOCR.app/Contents/MacOS/clipocr"
+            )),
+            |_| true
+        ));
+        // Non-.app dev/CLI binary rejected.
+        assert!(!macos_bundle_self_update_supported(
+            Some(Path::new("/Users/dev/clip-ocr/target/debug/clipocr")),
+            |_| true
+        ));
+        assert!(!macos_bundle_self_update_supported(None, |_| true));
+    }
+
+    #[test]
+    fn persisted_cadence_rejects_oversize_and_unix_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversize_path = dir.path().join("oversize.toml");
+        std::fs::write(
+            &oversize_path,
+            "#".repeat(MAX_CADENCE_FILE_BYTES as usize + 10),
+        )
+        .unwrap();
+        assert!(load_persisted_cadence(&oversize_path).is_none());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.toml");
+            std::fs::write(&real, "last_success_epoch = 1786665600\n").unwrap();
+            let link = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(load_persisted_cadence(&link).is_none());
+        }
+    }
+
+    #[test]
+    fn ureq_transport_real_http_loopback_enforces_size_cap_redirects_429_and_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_once(reply: Vec<u8>, delay: Duration) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    let _ = stream.write_all(&reply);
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/test"), handle)
+        }
+
+        let transport = UreqTransport;
+
+        // 1. 200 OK with body within max_body.
+        let (url, h) = spawn_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+            Duration::ZERO,
+        );
+        let r = transport.get(&url, Duration::from_secs(2), 16).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"hello");
+        h.join().unwrap();
+
+        // 2. 200 OK exceeding max_body returns exactly max_body + 1 bytes so caller rejects it.
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{}",
+            "x".repeat(64)
+        );
+        let (url, h) = spawn_once(big.into_bytes(), Duration::ZERO);
+        let r = transport.get(&url, Duration::from_secs(2), 16).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body.len(), 17);
+        h.join().unwrap();
+
+        // 3. 302 redirect returns Location without following automatically.
+        let (url, h) = spawn_once(
+            b"HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/a\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmove"
+                .to_vec(),
+            Duration::ZERO,
+        );
+        let r = transport.get(&url, Duration::from_secs(2), 64).unwrap();
+        assert_eq!(r.status, 302);
+        assert_eq!(
+            r.location.as_deref(),
+            Some("https://objects.githubusercontent.com/a")
+        );
+        h.join().unwrap();
+
+        // 4. 429 extracts and clamps Retry-After.
+        let (url, h) = spawn_once(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 999999999\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            Duration::ZERO,
+        );
+        let r = transport.get(&url, Duration::from_secs(2), 64).unwrap();
+        assert_eq!(r.status, 429);
+        assert_eq!(r.retry_after, Some(MAX_RETRY_AFTER));
+        h.join().unwrap();
+
+        // 5. Slow server triggers Connection timeout error.
+        let (url, h) = spawn_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            Duration::from_millis(400),
+        );
+        let err = transport
+            .get(&url, Duration::from_millis(80), 64)
+            .unwrap_err();
+        assert_eq!(err, TransportError::Connection);
+        h.join().unwrap();
     }
 
     // ---- time formatting ----
@@ -2446,11 +3558,16 @@ mod tests {
     #[test]
     fn format_utc_known_timestamps() {
         assert_eq!(format_utc(SystemTime::UNIX_EPOCH), "1970-01-01 00:00 UTC");
-        // 2026-08-14 00:00:00 UTC = 1786684800.
+        assert_eq!(
+            format_utc_iso(SystemTime::UNIX_EPOCH),
+            "1970-01-01T00:00:00Z"
+        );
+        // 2026-08-14 00:00:00 UTC = 1786665600.
         let t = UNIX_EPOCH + Duration::from_secs(1_786_665_600);
         assert_eq!(format_utc(t), "2026-08-14 00:00 UTC");
+        assert_eq!(format_utc_iso(t), "2026-08-14T00:00:00Z");
         // End-of-month and leap-day boundaries.
-        let t = UNIX_EPOCH + Duration::from_secs(1_782_624_000); // 2026-06-28? computed below
+        let t = UNIX_EPOCH + Duration::from_secs(1_782_624_000);
         let s = format_utc(t);
         assert!(s.ends_with("UTC") && s.len() == "YYYY-MM-DD HH:MM UTC".len());
     }

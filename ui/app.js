@@ -61,30 +61,34 @@ if (section === 'progress') {
     }
   };
 
-  const sub = listenEvent('progress-text', event => {
-    if (disposed || !event) return;
-    if (typeof event.payload === 'string' && event.payload.trim()) {
-      receivedProgressEvent = true;
-      setPillText(event.payload);
-    }
-  });
-  if (sub) {
-    sub.then(fn => {
-      if (disposed) {
-        if (typeof fn === 'function') fn();
-      } else {
-        unlistenProgress = fn;
+  async function initProgress() {
+    const sub = listenEvent('progress-text', event => {
+      if (disposed || !event) return;
+      if (typeof event.payload === 'string' && event.payload.trim()) {
+        receivedProgressEvent = true;
+        setPillText(event.payload);
       }
-    }).catch(() => {});
-  }
-
-  invoke('progress_message')
-    .then(text => {
+    });
+    if (sub) {
+      try {
+        const fn = await sub;
+        if (disposed) {
+          if (typeof fn === 'function') fn();
+          return;
+        }
+        unlistenProgress = fn;
+      } catch (_) {}
+    }
+    if (disposed) return;
+    try {
+      const text = await invoke('progress_message');
       if (!disposed && !receivedProgressEvent) {
         setPillText(text);
       }
-    })
-    .catch(() => {});
+    } catch (_) {}
+  }
+
+  initProgress();
 
   const cleanupProgress = () => {
     disposed = true;
@@ -107,6 +111,7 @@ if (section === 'settings') {
 
   const status = document.getElementById('status');
   const form = document.getElementById('form');
+  const settingsHeading = document.getElementById('settings-heading');
   const fieldsEl = document.getElementById('settings-fields');
   const hotkeyInput = document.getElementById('hotkey');
   const hotkeyPreview = document.getElementById('hotkey-preview');
@@ -126,18 +131,57 @@ if (section === 'settings') {
   const collapseCheckbox = document.getElementById('collapse');
   const loginCheckbox = document.getElementById('login');
   const updatesAutoCheckbox = document.getElementById('updates-auto');
+  const updatesDisclosure = document.getElementById('updates-disclosure');
   const saveButton = document.getElementById('save-button');
   const dirtyIndicator = document.getElementById('dirty-indicator');
+  const unsavedConfirmEl = document.getElementById('unsaved-confirm');
+  const unsavedConfirmText = document.getElementById('unsaved-confirm-text');
+  const unsavedConfirmSaveBtn = document.getElementById('unsaved-confirm-save');
+  const unsavedConfirmDiscardBtn = document.getElementById('unsaved-confirm-discard');
+  const unsavedConfirmCancelBtn = document.getElementById('unsaved-confirm-cancel');
+  const updateBanner = document.getElementById('update-banner');
+  const updateBannerTitle = document.getElementById('update-banner-title');
+  const updateBannerDate = document.getElementById('update-banner-date');
+  const updateBannerNotes = document.getElementById('update-banner-notes');
+  const updateBannerFallback = document.getElementById('update-banner-fallback');
+  const updateBannerDismiss = document.getElementById('update-banner-dismiss');
+  const updateBannerInstallBtn = document.getElementById('update-banner-install');
+  const updateBannerReviewBtn = document.getElementById('update-banner-review');
+  const updateLiveEl = document.getElementById('update-live');
   const updateStatusLine = document.getElementById('update-status');
+  const updateProgressWrap = document.getElementById('update-progress-wrap');
+  const updateProgressBar = document.getElementById('update-progress');
+  const updateProgressText = document.getElementById('update-progress-text');
+  const updateDetailsEl = document.getElementById('update-details');
+  const updateReleaseMeta = document.getElementById('update-release-meta');
+  const updateNotesEl = document.getElementById('update-notes');
+  const updateFallbackNote = document.getElementById('update-fallback-note');
   const updateCheckBtn = document.getElementById('update-check');
   const updateInstallBtn = document.getElementById('update-install');
+  const updateCancelBtn = document.getElementById('update-cancel');
   const updateReviewBtn = document.getElementById('update-review');
   const diagPermissionAction = document.getElementById('diag-permission-action');
   const openScreenRecordingBtn = document.getElementById('open-screen-recording');
 
+  const SELF_UPDATE_DISCLOSURE =
+    'When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. ' +
+    'GitHub can see your IP address. The check does not send your app version, platform, an installation ' +
+    'identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. ' +
+    '\u201cCheck for updates now\u201d makes one request even when automatic checks are off. Updates are only ' +
+    'downloaded and installed after you confirm, and every package is verified with ClipOCR\u2019s embedded ' +
+    'Ed25519 signing key before install.';
+  const MANUAL_UPDATE_DISCLOSURE =
+    'When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. ' +
+    'GitHub can see your IP address. The check does not send your app version, platform, an installation ' +
+    'identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. ' +
+    '\u201cCheck for updates now\u201d makes one request even when automatic checks are off. In-app installation ' +
+    'is not available for this package format; when an update is found, you can review it on GitHub or update ' +
+    'through your package manager.';
+  const NON_SELF_UPDATE_NOTE =
+    'In-app installation is not available for this package format. Open the release page or update via your package manager.';
+
   let currentVersion = '';
   let shippedEngine = '';
-  let currentPlatform = '';
   let installedLanguages = [];
   let selectedSecondary = new Set();
   let formLoaded = false;
@@ -146,18 +190,29 @@ if (section === 'settings') {
 
   let disposed = false;
   let loadRequestId = 0;
-  let updateEventSeq = 0;
+  let lastAppliedUpdateSeq = -1;
+  let bufferedUpdateEvent = null;
+  let bufferedDiagnosticsEvent = null;
+  let updateListenerReady = false;
   let diagEventSeq = 0;
   let lastUpdateState = null;
+  let transientUpdateNotice = null;
+  let dismissedBannerVersion = null;
   let manualCheckInFlight = false;
   let installPending = false;
-  let lastActionWasInstall = false;
+  let cancelInFlight = false;
+  let pendingUnsavedAction = null;
   let unlistenUpdate = null;
   let unlistenDiagnostics = null;
   let fallbackTimer = null;
+  let fallbackPollCount = 0;
 
   function isMacPlatform() {
-    return currentPlatform === 'macos' || shippedEngine === 'macVision';
+    return shippedEngine === 'macVision';
+  }
+
+  function isWindowsPlatform() {
+    return shippedEngine === 'WinRT';
   }
 
   function getActiveEngine() {
@@ -201,7 +256,7 @@ if (section === 'settings') {
           return mac ? 'Cmd' : 'Ctrl';
         }
         if (upper === 'SUPER' || upper === 'CMD' || upper === 'COMMAND') {
-          return mac ? 'Cmd' : 'Super';
+          return mac ? 'Cmd' : (isWindowsPlatform() ? 'Win' : 'Super');
         }
         if (upper === 'CONTROL' || upper === 'CTRL') {
           return 'Ctrl';
@@ -257,15 +312,63 @@ if (section === 'settings') {
     });
   }
 
+  function isFormDirty() {
+    return formLoaded && savedSnapshot !== null && captureFormSnapshot() !== savedSnapshot;
+  }
+
+  function syncUnsavedConfirmButtons() {
+    unsavedConfirmSaveBtn.disabled = saveInFlight;
+    unsavedConfirmDiscardBtn.disabled = saveInFlight;
+    unsavedConfirmCancelBtn.disabled = saveInFlight;
+  }
+
+  function hideUnsavedConfirm(restoreFocus) {
+    if (!pendingUnsavedAction && unsavedConfirmEl.hidden) return;
+    const triggerEl = pendingUnsavedAction && pendingUnsavedAction.triggerEl;
+    pendingUnsavedAction = null;
+    unsavedConfirmEl.hidden = true;
+    if (restoreFocus && triggerEl && triggerEl.isConnected && !triggerEl.hidden && !triggerEl.disabled) {
+      triggerEl.focus();
+    }
+  }
+
+  function showUnsavedConfirm(mode, triggerEl) {
+    pendingUnsavedAction = { mode, triggerEl: triggerEl || null };
+    if (mode === 'install') {
+      unsavedConfirmText.textContent =
+        'You have unsaved settings changes that will be lost when ClipOCR restarts.';
+      unsavedConfirmSaveBtn.textContent = 'Save & install';
+      unsavedConfirmDiscardBtn.textContent = 'Install without saving';
+      unsavedConfirmCancelBtn.textContent = 'Cancel';
+    } else {
+      unsavedConfirmText.textContent =
+        'You have unsaved settings changes. Save before closing?';
+      unsavedConfirmSaveBtn.textContent = 'Save & close';
+      unsavedConfirmDiscardBtn.textContent = 'Discard & close';
+      unsavedConfirmCancelBtn.textContent = 'Keep editing';
+    }
+    syncUnsavedConfirmButtons();
+    unsavedConfirmEl.hidden = false;
+    if (mode === 'close') {
+      unsavedConfirmCancelBtn.focus();
+    } else {
+      unsavedConfirmSaveBtn.focus();
+    }
+  }
+
   function updateDirtyState() {
     if (!formLoaded || savedSnapshot === null) {
       dirtyIndicator.hidden = true;
       saveButton.textContent = 'Save settings';
+      hideUnsavedConfirm(false);
       return;
     }
-    const dirty = captureFormSnapshot() !== savedSnapshot;
+    const dirty = isFormDirty();
     dirtyIndicator.hidden = !dirty;
     saveButton.textContent = dirty ? 'Save settings •' : 'Save settings';
+    if (!dirty) {
+      hideUnsavedConfirm(false);
+    }
   }
 
   function renderSecondaryChipsAndSummary() {
@@ -628,64 +731,386 @@ if (section === 'settings') {
       !event.shiftKey
     ) {
       event.preventDefault();
-      closeSettingsWindow();
+      if (saveInFlight) return;
+      if (pendingUnsavedAction) {
+        hideUnsavedConfirm(true);
+      } else if (isFormDirty()) {
+        showUnsavedConfirm('close', document.activeElement);
+      } else {
+        closeSettingsWindow();
+      }
     }
   });
+
+  function ensureSentence(text) {
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) return '';
+    return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+  }
+
+  function parseUtcTimestamp(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const legacyMatch = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC$/.exec(trimmed);
+    const iso = legacyMatch ? `${legacyMatch[1]}T${legacyMatch[2]}:00Z` : trimmed;
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+
+  function formatLocalDateTime(raw) {
+    const date = parseUtcTimestamp(raw);
+    if (!date) return typeof raw === 'string' ? raw.trim() : '';
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }).format(date);
+    } catch (_) {
+      return typeof raw === 'string' ? raw.trim() : '';
+    }
+  }
+
+  function formatLocalDate(raw) {
+    const date = parseUtcTimestamp(raw);
+    if (!date) return typeof raw === 'string' ? raw.trim() : '';
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+      }).format(date);
+    } catch (_) {
+      return typeof raw === 'string' ? raw.trim() : '';
+    }
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '';
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function hideElementSafely(el, fallbackFocusEl) {
+    if (!el || el.hidden) return;
+    const active = document.activeElement;
+    const hadFocus = active === el || (active && el.contains(active));
+    el.hidden = true;
+    if (hadFocus && fallbackFocusEl && !fallbackFocusEl.hidden) {
+      fallbackFocusEl.focus();
+    }
+  }
+
+  function setUpdateStatusText(text, tone) {
+    updateStatusLine.className = tone || '';
+    if (updateStatusLine.textContent !== text) {
+      updateStatusLine.textContent = text;
+    }
+  }
+
+  function setTransientUpdateNotice(text, tone) {
+    transientUpdateNotice = {
+      forSeq: lastAppliedUpdateSeq,
+      text,
+      tone: tone || '',
+    };
+    setUpdateStatusText(text, tone);
+  }
+
+  function clearFallbackTimer() {
+    if (fallbackTimer !== null) {
+      window.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    fallbackPollCount = 0;
+  }
+
+  function scheduleCheckFallback() {
+    clearFallbackTimer();
+    const maxPolls = updateListenerReady ? 1 : 16;
+    const delayMs = updateListenerReady ? 22000 : 1500;
+    const poll = () => {
+      fallbackTimer = null;
+      if (disposed || !formLoaded) return;
+      if (!lastUpdateState || lastUpdateState.state !== 'checking') {
+        fallbackPollCount = 0;
+        return;
+      }
+      fallbackPollCount += 1;
+      refreshPassiveState();
+      if (fallbackPollCount < maxPolls) {
+        fallbackTimer = window.setTimeout(poll, delayMs);
+      }
+    };
+    fallbackTimer = window.setTimeout(poll, delayMs);
+  }
 
   function isUpdateBusy(u) {
     return Boolean(u && (u.state === 'checking' || u.state === 'downloading' || u.state === 'installing'));
   }
 
   function syncUpdateButtons() {
-    const busy = isUpdateBusy(lastUpdateState) || manualCheckInFlight || installPending;
+    const busy = isUpdateBusy(lastUpdateState) || manualCheckInFlight || installPending || cancelInFlight;
     updateCheckBtn.disabled = !formLoaded || busy;
     updateInstallBtn.disabled = !formLoaded || busy;
+    updateBannerInstallBtn.disabled = !formLoaded || busy;
+    const canCancelNow = Boolean(
+      lastUpdateState &&
+      lastUpdateState.state === 'downloading' &&
+      lastUpdateState.can_cancel
+    );
+    updateCancelBtn.disabled = !formLoaded || cancelInFlight || !canCancelNow;
+    syncUnsavedConfirmButtons();
   }
 
-  // Render ONLY the update region from a settings view or update-state event:
-  // never writes to form inputs, save-status, focus, or selection.
+  function getProgressPercent(u) {
+    if (typeof u.progress_percent === 'number' && Number.isFinite(u.progress_percent)) {
+      return Math.max(0, Math.min(100, Math.round(u.progress_percent)));
+    }
+    if (typeof u.percent === 'number' && Number.isFinite(u.percent)) {
+      return Math.max(0, Math.min(100, Math.round(u.percent)));
+    }
+    return null;
+  }
+
+  // Render ONLY the update region and banner from a validated UpdateView:
+  // never writes to form inputs, save-status, or selection.
   function renderUpdateRegion(update, version) {
     const u = update || {};
     lastUpdateState = u;
     const v = version || currentVersion;
-    const last = u.last_checked ? `Last successful check: ${u.last_checked}.` : 'Last successful check: Never.';
+    const canInstall = Boolean(u.can_install);
+    const isAvailable = u.state === 'available';
+    const isInstallFailure =
+      u.state === 'failed' &&
+      (u.phase === 'install' ||
+        (u.phase == null &&
+          typeof u.reason === 'string' &&
+          u.reason.startsWith('Update ') &&
+          u.reason !== 'Update service unavailable'));
+    const isInstallRetryable = isInstallFailure && Boolean(u.latest);
+    const hasNotesUrl = typeof u.notes_url === 'string' && u.notes_url.trim().length > 0;
+    const notesText = typeof u.notes === 'string' ? u.notes.trim() : '';
+    const pubDateLabel = u.pub_date ? formatLocalDate(u.pub_date) : '';
+    const lastCheckedLabel = u.last_checked ? formatLocalDateTime(u.last_checked) : '';
+    const lastSuccessSentence = lastCheckedLabel
+      ? `Last successful check: ${lastCheckedLabel}.`
+      : 'Last successful check: Never.';
 
-    if (u.state === 'checking') {
-      updateStatusLine.textContent = 'Checking for updates…';
-    } else if (u.state === 'downloading') {
-      lastActionWasInstall = true;
-      const pct = typeof u.percent === 'number' ? ` ${u.percent}%` : '';
-      updateStatusLine.textContent = `Downloading ClipOCR v${u.latest}…${pct}`;
-    } else if (u.state === 'installing') {
-      lastActionWasInstall = true;
-      updateStatusLine.textContent = `Installing ClipOCR v${u.latest} and restarting…`;
-    } else if (u.state === 'up_to_date') {
-      if (!installPending) lastActionWasInstall = false;
-      updateStatusLine.textContent = `ClipOCR v${v} is up to date. Last checked: ${u.last_checked || 'Never'}.`;
-    } else if (u.state === 'available') {
-      if (!installPending) lastActionWasInstall = false;
-      updateStatusLine.textContent = `ClipOCR v${u.latest} is available. Installed: v${v}.`;
-    } else if (u.state === 'failed') {
-      const reason = u.reason || 'Update service unavailable';
-      const isInstallFailure =
-        u.phase === 'install' ||
-        (reason.startsWith('Update ') && reason !== 'Update service unavailable') ||
-        (lastActionWasInstall && reason === 'Update service unavailable');
-      updateStatusLine.textContent = isInstallFailure
-        ? `Could not install update: ${reason}. ${last}`
-        : `Could not check for updates: ${reason}. ${last}`;
-    } else {
-      updateStatusLine.textContent = 'No update check has been made yet.';
+    if (updatesDisclosure) {
+      updatesDisclosure.textContent = canInstall
+        ? SELF_UPDATE_DISCLOSURE
+        : MANUAL_UPDATE_DISCLOSURE;
     }
 
-    const canInstall = Boolean(u.can_install);
-    const available = u.state === 'available';
-    const hasNotes = typeof u.notes_url === 'string' && u.notes_url.trim().length > 0;
+    const activeNotice =
+      transientUpdateNotice &&
+      (typeof u.seq !== 'number' || u.seq <= transientUpdateNotice.forSeq)
+        ? transientUpdateNotice
+        : null;
 
-    updateInstallBtn.hidden = !(available && canInstall);
-    updateReviewBtn.hidden = !hasNotes;
-    updateReviewBtn.textContent = canInstall ? 'Release notes…' : 'Review update…';
+    if (activeNotice) {
+      setUpdateStatusText(activeNotice.text, activeNotice.tone);
+    } else if (u.state === 'checking') {
+      setUpdateStatusText('Checking for updates…', '');
+    } else if (u.state === 'downloading') {
+      const target = u.latest ? `ClipOCR v${u.latest}` : 'update';
+      setUpdateStatusText(`Downloading ${target}…`, '');
+    } else if (u.state === 'installing') {
+      const target = u.latest ? `ClipOCR v${u.latest}` : 'update';
+      setUpdateStatusText(`Installing ${target} and restarting…`, '');
+    } else if (u.state === 'up_to_date') {
+      const checkedPart = lastCheckedLabel ? ` Last checked: ${lastCheckedLabel}.` : '';
+      const queuedPart = u.pending_check ? ' Check queued.' : '';
+      setUpdateStatusText(`ClipOCR v${v} is up to date.${checkedPart}${queuedPart}`, 'ok');
+    } else if (u.state === 'available') {
+      const queuedPart = u.pending_check ? ' Check queued.' : '';
+      setUpdateStatusText(`ClipOCR v${u.latest} is available (installed: v${v}).${queuedPart}`, 'warn');
+    } else if (u.state === 'failed') {
+      const reason = u.reason || 'Update service unavailable';
+      if (isInstallFailure) {
+        const subject = u.latest ? `ClipOCR v${u.latest}` : 'update';
+        setUpdateStatusText(
+          `Could not install ${subject}: ${reason}. ${lastSuccessSentence}`,
+          'err'
+        );
+      } else {
+        setUpdateStatusText(
+          `Could not check for updates: ${reason}. ${lastSuccessSentence}`,
+          'err'
+        );
+      }
+    } else if (u.state === 'off') {
+      if (u.pending_check) {
+        setUpdateStatusText(
+          'Update check queued — will run after the current capture finishes.',
+          'warn'
+        );
+      } else {
+        setUpdateStatusText('Automatic update checks are off.', '');
+      }
+    } else if (u.pending_check) {
+      setUpdateStatusText(
+        'Update check queued — will run after the current capture finishes.',
+        'warn'
+      );
+    } else {
+      setUpdateStatusText('Automatic checks are on. No check has been made yet.', '');
+    }
+
+    // Visual progress bar + bytes readout lives OUTSIDE the aria-live status node.
+    if (u.state === 'downloading') {
+      const pct = getProgressPercent(u);
+      const hasDownloaded = typeof u.downloaded_bytes === 'number' && u.downloaded_bytes >= 0;
+      const hasTotal = typeof u.total_bytes === 'number' && u.total_bytes > 0;
+      let readout = 'Starting download…';
+      if (hasDownloaded && hasTotal) {
+        const bytesPart = `${formatBytes(u.downloaded_bytes)} / ${formatBytes(u.total_bytes)}`;
+        readout = pct !== null ? `${pct}% · ${bytesPart}` : bytesPart;
+      } else if (hasDownloaded && u.downloaded_bytes > 0) {
+        readout = `${formatBytes(u.downloaded_bytes)} downloaded`;
+      } else if (pct !== null) {
+        readout = `${pct}%`;
+      }
+      if (pct !== null) {
+        updateProgressBar.value = pct;
+        updateProgressBar.setAttribute('aria-valuenow', String(pct));
+      } else {
+        updateProgressBar.removeAttribute('value');
+        updateProgressBar.removeAttribute('aria-valuenow');
+      }
+      updateProgressBar.setAttribute('aria-valuetext', readout);
+      updateProgressText.textContent = readout;
+      updateProgressWrap.hidden = false;
+    } else if (u.state === 'installing') {
+      updateProgressBar.removeAttribute('value');
+      updateProgressBar.removeAttribute('aria-valuenow');
+      updateProgressBar.setAttribute('aria-valuetext', 'Installing update and restarting');
+      updateProgressText.textContent = 'Installing update and restarting…';
+      updateProgressWrap.hidden = false;
+    } else {
+      updateProgressWrap.hidden = true;
+      updateProgressText.textContent = '';
+    }
+
+    // Release metadata & notes preview inside #updates (strictly textContent).
+    const showDetails = Boolean(u.latest) && (
+      isAvailable ||
+      isInstallRetryable ||
+      u.state === 'downloading' ||
+      u.state === 'installing'
+    );
+    if (showDetails) {
+      const versionDiff = v ? `v${v} → v${u.latest}` : `v${u.latest}`;
+      updateReleaseMeta.textContent = pubDateLabel
+        ? `${versionDiff} · Released ${pubDateLabel}`
+        : versionDiff;
+      updateReleaseMeta.hidden = false;
+      updateNotesEl.textContent = notesText;
+      updateNotesEl.hidden = !notesText;
+      const showFallbackNote = !canInstall && (isAvailable || isInstallRetryable);
+      updateFallbackNote.textContent = showFallbackNote ? NON_SELF_UPDATE_NOTE : '';
+      updateFallbackNote.hidden = !showFallbackNote;
+      updateDetailsEl.hidden = false;
+    } else {
+      updateDetailsEl.hidden = true;
+      updateReleaseMeta.hidden = true;
+      updateNotesEl.hidden = true;
+      updateFallbackNote.hidden = true;
+    }
+
+    const showInstall = canInstall && (isAvailable || isInstallRetryable);
+    const showCancel = u.state === 'downloading' && Boolean(u.can_cancel);
+    const installLabel = isInstallRetryable ? 'Retry install…' : 'Install update & restart…';
+    const reviewLabel = canInstall
+      ? 'Release notes (opens in browser)'
+      : 'Review update (opens in browser)';
+
+    if (!showInstall && !updateInstallBtn.hidden) {
+      hideElementSafely(updateInstallBtn, updateStatusLine);
+    } else {
+      updateInstallBtn.hidden = !showInstall;
+    }
+    updateInstallBtn.textContent = installLabel;
+
+    if (!showCancel && !updateCancelBtn.hidden) {
+      hideElementSafely(updateCancelBtn, updateStatusLine);
+    } else {
+      updateCancelBtn.hidden = !showCancel;
+    }
+
+    updateReviewBtn.hidden = !hasNotesUrl;
+    updateReviewBtn.textContent = reviewLabel;
+
+    if (updateLiveEl) {
+      updateLiveEl.setAttribute('aria-busy', isUpdateBusy(u) ? 'true' : 'false');
+    }
+
+    // Top-of-Settings update banner (dismissible per version for the session).
+    const showBanner = Boolean(u.latest) &&
+      (isAvailable || isInstallRetryable) &&
+      dismissedBannerVersion !== u.latest;
+    if (showBanner) {
+      const versionDiff = v ? `v${v} → v${u.latest}` : `v${u.latest}`;
+      updateBanner.classList.toggle('is-error', isInstallRetryable);
+      updateBannerTitle.textContent = isInstallRetryable
+        ? `Update install failed (${versionDiff})`
+        : `Update available: ${versionDiff}`;
+      updateBannerDate.textContent = pubDateLabel ? `Released ${pubDateLabel}` : '';
+      updateBannerDate.hidden = !pubDateLabel;
+      updateBannerNotes.textContent = notesText;
+      updateBannerNotes.hidden = !notesText;
+      updateBannerFallback.textContent = canInstall ? '' : NON_SELF_UPDATE_NOTE;
+      updateBannerFallback.hidden = canInstall;
+      updateBannerInstallBtn.hidden = !canInstall;
+      updateBannerInstallBtn.textContent = installLabel;
+      updateBannerReviewBtn.hidden = !hasNotesUrl;
+      updateBannerReviewBtn.textContent = reviewLabel;
+      updateBanner.hidden = false;
+    } else if (!updateBanner.hidden) {
+      hideElementSafely(updateBanner, updateStatusLine);
+    }
+
     syncUpdateButtons();
+  }
+
+  function applyUpdateView(update, version, options) {
+    if (!update || typeof update !== 'object') return false;
+    const force = Boolean(options && options.force);
+    const hasSeq = typeof update.seq === 'number' && Number.isFinite(update.seq);
+    if (hasSeq) {
+      if (update.seq < lastAppliedUpdateSeq) {
+        return false;
+      }
+      const sameSeqProgressChanged =
+        update.seq === lastAppliedUpdateSeq &&
+        lastUpdateState !== null &&
+        update.state === 'downloading' &&
+        (getProgressPercent(update) !== getProgressPercent(lastUpdateState) ||
+          update.downloaded_bytes !== lastUpdateState.downloaded_bytes ||
+          update.total_bytes !== lastUpdateState.total_bytes);
+      if (
+        update.seq === lastAppliedUpdateSeq &&
+        lastUpdateState !== null &&
+        !force &&
+        !sameSeqProgressChanged
+      ) {
+        syncUpdateButtons();
+        return false;
+      }
+      if (update.seq > lastAppliedUpdateSeq) {
+        lastAppliedUpdateSeq = update.seq;
+        if (transientUpdateNotice && update.seq > transientUpdateNotice.forSeq) {
+          transientUpdateNotice = null;
+        }
+      }
+    }
+    if (update.state !== 'checking') {
+      clearFallbackTimer();
+    }
+    renderUpdateRegion(update, version);
+    return true;
   }
 
   function formatDiagnosticStatus(raw) {
@@ -759,9 +1184,9 @@ if (section === 'settings') {
 
   function renderEngineControl(view) {
     const configured = view.config.engine || '';
-    const available = Array.isArray(view.available_engines) && view.available_engines.length > 0
-      ? view.available_engines.filter(Boolean)
-      : (view.shipped_engine ? [view.shipped_engine] : (configured ? [configured] : []));
+    const available = view.shipped_engine
+      ? [view.shipped_engine]
+      : (configured ? [configured] : []);
 
     const options = [];
     for (const id of available) {
@@ -823,7 +1248,6 @@ if (section === 'settings') {
   function render(view) {
     currentVersion = view.version || '';
     shippedEngine = view.shipped_engine || view.config.engine || '';
-    currentPlatform = typeof view.platform === 'string' ? view.platform : '';
     installedLanguages = Array.isArray(view.languages) ? view.languages.slice() : [];
 
     document.getElementById('version').textContent = view.version ? `v${view.version}` : '';
@@ -845,7 +1269,7 @@ if (section === 'settings') {
       typeof view.config.min_confidence === 'number' ? view.config.min_confidence : 0.5
     );
     minConfidenceInput.value = confFixed;
-    minConfidenceOutput.textContent = formatConfidenceDisplay(confFixed);
+    minConfidenceOutput.textContent = formatConfidenceDisplay(minConfidenceInput.value);
     syncEngineDependentRows();
 
     collapseCheckbox.checked = Boolean(view.config.collapse_line_breaks);
@@ -855,8 +1279,20 @@ if (section === 'settings') {
     formLoaded = true;
     setFormInteractive(true);
 
-    renderUpdateRegion(view.update, view.version);
+    // Apply update state monotonically by backend seq so save/load never
+    // regresses past a newer push event.
+    applyUpdateView(view.update, view.version, { force: lastUpdateState === null });
+    if (bufferedUpdateEvent) {
+      const pending = bufferedUpdateEvent;
+      bufferedUpdateEvent = null;
+      applyUpdateView(pending, currentVersion);
+    }
     renderDiagnostics(view.diagnostics);
+    if (bufferedDiagnosticsEvent) {
+      const pendingDiag = bufferedDiagnosticsEvent;
+      bufferedDiagnosticsEvent = null;
+      renderDiagnostics(pendingDiag);
+    }
 
     savedSnapshot = captureFormSnapshot();
     updateDirtyState();
@@ -873,34 +1309,15 @@ if (section === 'settings') {
     }
   }
 
-  // Initial settings load with monotonic request ID guard.
-  const initialReqId = ++loadRequestId;
-  invoke('load_settings')
-    .then(view => {
-      if (disposed || initialReqId !== loadRequestId) return;
-      render(view);
-    })
-    .catch(error => {
-      if (disposed || initialReqId !== loadRequestId) return;
-      formLoaded = false;
-      setFormInteractive(false);
-      const msg = extractErrorMessage(error);
-      status.className = 'err';
-      status.textContent = msg ? `Settings unavailable: ${msg}` : 'Settings unavailable.';
-    });
-
   function refreshPassiveState() {
     if (disposed || !formLoaded) return;
     const reqId = ++loadRequestId;
-    const updateSeqAtStart = updateEventSeq;
     const diagSeqAtStart = diagEventSeq;
     invoke('load_settings')
       .then(view => {
         if (disposed || reqId !== loadRequestId) return;
         currentVersion = view.version || currentVersion;
-        if (updateEventSeq === updateSeqAtStart) {
-          renderUpdateRegion(view.update, view.version);
-        }
+        applyUpdateView(view.update, view.version);
         if (diagEventSeq === diagSeqAtStart) {
           renderDiagnostics(view.diagnostics);
         }
@@ -908,39 +1325,79 @@ if (section === 'settings') {
       .catch(() => {});
   }
 
-  const updateSub = listenEvent('update-state', event => {
-    if (disposed || !event || !event.payload) return;
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer);
-      fallbackTimer = null;
-    }
-    updateEventSeq += 1;
-    renderUpdateRegion(event.payload, currentVersion);
-  });
-  if (updateSub) {
-    updateSub.then(fn => {
-      if (disposed) {
-        if (typeof fn === 'function') fn();
-      } else {
-        unlistenUpdate = fn;
+  async function initSettings() {
+    // Register event listeners BEFORE initial load_settings so no update-state
+    // or diagnostics-updated push events are missed in the startup gap.
+    const updateSub = listenEvent('update-state', event => {
+      if (disposed || !event || !event.payload) return;
+      if (!formLoaded) {
+        const incomingSeq = typeof event.payload.seq === 'number' ? event.payload.seq : -1;
+        const bufferedSeq =
+          bufferedUpdateEvent && typeof bufferedUpdateEvent.seq === 'number'
+            ? bufferedUpdateEvent.seq
+            : -1;
+        if (!bufferedUpdateEvent || incomingSeq >= bufferedSeq) {
+          bufferedUpdateEvent = event.payload;
+        }
+        return;
       }
-    }).catch(() => {});
+      applyUpdateView(event.payload, currentVersion);
+    });
+
+    const diagSub = listenEvent('diagnostics-updated', event => {
+      if (disposed || !event || !event.payload) return;
+      diagEventSeq += 1;
+      if (!formLoaded) {
+        bufferedDiagnosticsEvent = event.payload;
+        return;
+      }
+      renderDiagnostics(event.payload);
+    });
+
+    await Promise.all([
+      updateSub
+        ? updateSub
+            .then(fn => {
+              if (disposed) {
+                if (typeof fn === 'function') fn();
+              } else {
+                unlistenUpdate = fn;
+                updateListenerReady = typeof fn === 'function';
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+      diagSub
+        ? diagSub
+            .then(fn => {
+              if (disposed) {
+                if (typeof fn === 'function') fn();
+              } else {
+                unlistenDiagnostics = fn;
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve(),
+    ]);
+
+    if (disposed) return;
+
+    const initialReqId = ++loadRequestId;
+    try {
+      const view = await invoke('load_settings');
+      if (disposed || initialReqId !== loadRequestId) return;
+      render(view);
+    } catch (error) {
+      if (disposed || initialReqId !== loadRequestId) return;
+      formLoaded = false;
+      setFormInteractive(false);
+      const msg = extractErrorMessage(error);
+      status.className = 'err';
+      status.textContent = msg ? `Settings unavailable: ${msg}` : 'Settings unavailable.';
+    }
   }
 
-  const diagSub = listenEvent('diagnostics-updated', event => {
-    if (disposed || !event || !event.payload) return;
-    diagEventSeq += 1;
-    renderDiagnostics(event.payload);
-  });
-  if (diagSub) {
-    diagSub.then(fn => {
-      if (disposed) {
-        if (typeof fn === 'function') fn();
-      } else {
-        unlistenDiagnostics = fn;
-      }
-    }).catch(() => {});
-  }
+  initSettings();
 
   window.addEventListener('focus', refreshPassiveState);
   document.addEventListener('visibilitychange', () => {
@@ -950,10 +1407,7 @@ if (section === 'settings') {
   function cleanupSettings() {
     disposed = true;
     stopRecording(true);
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer);
-      fallbackTimer = null;
-    }
+    clearFallbackTimer();
     if (typeof unlistenUpdate === 'function') {
       unlistenUpdate();
       unlistenUpdate = null;
@@ -979,101 +1433,166 @@ if (section === 'settings') {
       });
   });
 
-  updateCheckBtn.addEventListener('click', () => {
-    if (manualCheckInFlight || installPending || !formLoaded) return;
-    manualCheckInFlight = true;
-    lastActionWasInstall = false;
-    syncUpdateButtons();
-    const seqBefore = updateEventSeq;
-    // Set optimistic pending text BEFORE invoke so any synchronously emitted
-    // update-state event (e.g. throttled, deferred, or fast-failed) wins.
-    updateStatusLine.textContent = 'Checking for updates…';
-
-    invoke('request_update_check')
-      .then(() => {
-        if (disposed) return;
-        if (updateEventSeq === seqBefore) {
-          if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
-          fallbackTimer = window.setTimeout(() => {
-            fallbackTimer = null;
-            refreshPassiveState();
-          }, updateSub ? 1500 : 3000);
-        }
-      })
-      .catch(error => {
-        if (disposed) return;
-        if (updateEventSeq === seqBefore) {
-          const msg = extractErrorMessage(error);
-          updateStatusLine.textContent = msg || 'Check could not be started.';
-        }
-      })
-      .finally(() => {
-        manualCheckInFlight = false;
-        if (disposed) return;
-        syncUpdateButtons();
-      });
+  updateBannerDismiss.addEventListener('click', () => {
+    if (lastUpdateState && lastUpdateState.latest) {
+      dismissedBannerVersion = lastUpdateState.latest;
+    }
+    hideElementSafely(updateBanner, settingsHeading);
   });
 
-  updateInstallBtn.addEventListener('click', async () => {
-    if (installPending || manualCheckInFlight || !formLoaded) return;
-    installPending = true;
-    lastActionWasInstall = true;
+  updateCheckBtn.addEventListener('click', async () => {
+    if (manualCheckInFlight || installPending || cancelInFlight || !formLoaded) return;
+    manualCheckInFlight = true;
+    transientUpdateNotice = null;
     syncUpdateButtons();
-    let installError = '';
 
     try {
-      await invoke('install_update');
-    } catch (error) {
-      installError = extractErrorMessage(error);
-    } finally {
-      installPending = false;
-      if (!disposed) {
-        const reqId = ++loadRequestId;
-        const updateSeqAtStart = updateEventSeq;
-        const diagSeqAtStart = diagEventSeq;
-        try {
-          const view = await invoke('load_settings');
-          if (!disposed && reqId === loadRequestId) {
-            currentVersion = view.version || currentVersion;
-            if (updateEventSeq === updateSeqAtStart) {
-              renderUpdateRegion(view.update, view.version);
-            } else {
-              syncUpdateButtons();
-            }
-            if (diagEventSeq === diagSeqAtStart) {
-              renderDiagnostics(view.diagnostics);
-            }
-            if (installError && (!view.update || view.update.state !== 'failed')) {
-              updateStatusLine.textContent = `Could not install update: ${installError}.`;
-            }
-          } else if (!disposed) {
-            syncUpdateButtons();
-          }
-        } catch (_) {
-          if (!disposed) {
-            syncUpdateButtons();
-            if (installError) {
-              updateStatusLine.textContent = `Could not install update: ${installError}.`;
-            }
-          }
+      const res = await invoke('request_update_check');
+      if (disposed) return;
+      const updateObj = res && typeof res === 'object' && res.update ? res.update : null;
+      const outcome = res && typeof res === 'object' ? res.outcome : null;
+
+      if (updateObj) {
+        applyUpdateView(updateObj, currentVersion, { force: true });
+      }
+
+      if (outcome === 'started') {
+        if (!updateObj) {
+          setUpdateStatusText('Checking for updates…', '');
         }
+        if (!lastUpdateState || lastUpdateState.state === 'checking') {
+          scheduleCheckFallback();
+        }
+      } else if (outcome === 'deferred') {
+        setTransientUpdateNotice(
+          'Update check queued — will run after the current capture finishes.',
+          'warn'
+        );
+      } else if (outcome === 'throttled') {
+        const secs =
+          typeof res.retry_after_secs === 'number' && res.retry_after_secs > 0
+            ? Math.ceil(res.retry_after_secs)
+            : null;
+        const msg = secs
+          ? `Recently checked — please wait ${secs}s before checking again.`
+          : 'Recently checked — please wait a moment before checking again.';
+        setTransientUpdateNotice(msg, 'warn');
+      } else if (outcome === 'busy') {
+        if (!updateObj) {
+          refreshPassiveState();
+        }
+      } else if (!updateObj) {
+        scheduleCheckFallback();
+      }
+    } catch (error) {
+      if (disposed) return;
+      const msg = ensureSentence(extractErrorMessage(error)) || 'Check could not be started.';
+      setTransientUpdateNotice(msg, 'err');
+    } finally {
+      manualCheckInFlight = false;
+      if (!disposed) {
+        syncUpdateButtons();
       }
     }
   });
 
-  updateReviewBtn.addEventListener('click', () => {
-    invoke('open_update_page').catch(error => {
-      const msg = extractErrorMessage(error);
-      updateStatusLine.textContent = msg || 'Update link unavailable.';
-    });
+  async function performInstallUpdate() {
+    if (saveInFlight || installPending || manualCheckInFlight || cancelInFlight || !formLoaded) return;
+    installPending = true;
+    transientUpdateNotice = null;
+    syncUpdateButtons();
+    let installError = '';
+    let result = null;
+
+    try {
+      result = await invoke('install_update');
+    } catch (error) {
+      installError = extractErrorMessage(error) || 'Update could not be started.';
+    } finally {
+      installPending = false;
+      if (!disposed) {
+        const updateObj = result && typeof result === 'object' && result.update ? result.update : null;
+        if (updateObj) {
+          applyUpdateView(updateObj, currentVersion, { force: true });
+        }
+
+        if (installError) {
+          // Always surface install_update rejection unconditionally, even if
+          // a focus event from the closing native dialog triggered a passive
+          // load_settings refresh and incremented loadRequestId.
+          setTransientUpdateNotice(
+            `Could not install update: ${ensureSentence(installError)}`,
+            'err'
+          );
+          refreshPassiveState();
+        } else if (!updateObj) {
+          refreshPassiveState();
+        }
+        syncUpdateButtons();
+      }
+    }
+  }
+
+  function requestInstallUpdate(triggerEl) {
+    if (saveInFlight || installPending || manualCheckInFlight || cancelInFlight || !formLoaded) return;
+    if (isFormDirty()) {
+      showUnsavedConfirm('install', triggerEl);
+      return;
+    }
+    performInstallUpdate();
+  }
+
+  updateInstallBtn.addEventListener('click', () => requestInstallUpdate(updateInstallBtn));
+  updateBannerInstallBtn.addEventListener('click', () => requestInstallUpdate(updateBannerInstallBtn));
+
+  updateCancelBtn.addEventListener('click', async () => {
+    if (cancelInFlight || !formLoaded) return;
+    cancelInFlight = true;
+    syncUpdateButtons();
+    try {
+      const view = await invoke('cancel_update');
+      if (disposed) return;
+      if (view && typeof view === 'object') {
+        applyUpdateView(view, currentVersion, { force: true });
+        if (view.state === 'available' && view.latest) {
+          setTransientUpdateNotice(
+            `Download cancelled. ClipOCR v${view.latest} is still available (installed: v${currentVersion}).`,
+            'warn'
+          );
+        }
+      } else {
+        refreshPassiveState();
+      }
+    } catch (error) {
+      if (disposed) return;
+      const msg = ensureSentence(extractErrorMessage(error)) || 'Could not cancel download.';
+      setTransientUpdateNotice(`Could not cancel download: ${msg}`, 'err');
+    } finally {
+      cancelInFlight = false;
+      if (!disposed) {
+        syncUpdateButtons();
+      }
+    }
   });
 
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    if (!formLoaded || saveInFlight) return;
+  function openUpdateReleasePage() {
+    invoke('open_update_page').catch(error => {
+      if (disposed) return;
+      const msg = ensureSentence(extractErrorMessage(error)) || 'Update link unavailable.';
+      setTransientUpdateNotice(msg, 'err');
+    });
+  }
+
+  updateReviewBtn.addEventListener('click', openUpdateReleasePage);
+  updateBannerReviewBtn.addEventListener('click', openUpdateReleasePage);
+
+  async function saveSettings(options) {
+    const focusSaveButton = !options || options.focusSaveButton !== false;
+    if (!formLoaded || saveInFlight) return false;
     stopRecording(false);
     saveInFlight = true;
     saveButton.disabled = true;
+    syncUnsavedConfirmButtons();
     status.className = '';
     status.textContent = 'Saving…';
 
@@ -1094,7 +1613,7 @@ if (section === 'settings') {
           update_checks: updatesAutoCheckbox.checked,
         },
       });
-      if (disposed) return;
+      if (disposed) return false;
       // Advance loadRequestId so any passive refresh started before save
       // completed cannot overwrite the newly saved state.
       loadRequestId += 1;
@@ -1109,17 +1628,67 @@ if (section === 'settings') {
         status.className = 'ok';
         status.textContent = '✓ Settings saved.';
       }
+      return true;
     } catch (error) {
       // Surface the real reason only — no internal ids or window URL.
       // The user's edits stay in the form untouched.
       const message = extractErrorMessage(error);
       status.className = 'err';
       status.textContent = `${message || 'Could not save settings.'} Your changes have not been saved.`;
+      return false;
     } finally {
       saveInFlight = false;
       saveButton.disabled = !formLoaded;
-      if (formLoaded) saveButton.focus();
+      syncUnsavedConfirmButtons();
+      if (formLoaded && focusSaveButton) saveButton.focus();
     }
+  }
+
+  unsavedConfirmSaveBtn.addEventListener('click', async () => {
+    if (saveInFlight) return;
+    const action = pendingUnsavedAction;
+    if (!action) return;
+    const saved = await saveSettings({ focusSaveButton: false });
+    if (disposed) return;
+    if (!saved) {
+      hideUnsavedConfirm(true);
+      if (
+        formLoaded &&
+        (!document.activeElement || document.activeElement === document.body)
+      ) {
+        saveButton.focus();
+      }
+      return;
+    }
+    hideUnsavedConfirm(false);
+    if (action.mode === 'close') {
+      closeSettingsWindow();
+    } else if (action.mode === 'install') {
+      performInstallUpdate();
+    }
+  });
+
+  unsavedConfirmDiscardBtn.addEventListener('click', () => {
+    if (saveInFlight) return;
+    const action = pendingUnsavedAction;
+    if (!action) return;
+    hideUnsavedConfirm(false);
+    if (action.mode === 'close') {
+      closeSettingsWindow();
+    } else if (action.mode === 'install') {
+      performInstallUpdate();
+    }
+  });
+
+  unsavedConfirmCancelBtn.addEventListener('click', () => {
+    if (saveInFlight) return;
+    hideUnsavedConfirm(true);
+  });
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    hideUnsavedConfirm(false);
+    saveSettings({ focusSaveButton: true });
   });
 }
 

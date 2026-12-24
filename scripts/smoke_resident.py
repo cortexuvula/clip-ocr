@@ -37,7 +37,9 @@ def candidate_binaries() -> list[Path]:
     """Candidate executable paths in preference order for the current OS."""
     if sys.platform == "darwin":
         return [
+            REPO_ROOT / "target" / "universal-apple-darwin" / "release" / "bundle" / "macos" / "ClipOCR.app" / "Contents" / "MacOS" / "clipocr",
             REPO_ROOT / "target" / "release" / "bundle" / "macos" / "ClipOCR.app" / "Contents" / "MacOS" / "clipocr",
+            REPO_ROOT / "target" / "universal-apple-darwin" / "debug" / "bundle" / "macos" / "ClipOCR.app" / "Contents" / "MacOS" / "clipocr",
             REPO_ROOT / "target" / "debug" / "bundle" / "macos" / "ClipOCR.app" / "Contents" / "MacOS" / "clipocr",
             REPO_ROOT / "target" / "release" / "clipocr",
             REPO_ROOT / "target" / "debug" / "clipocr",
@@ -120,7 +122,6 @@ def _windows_lock_held(lock_path: Path) -> bool:
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.windll.kernel32
     GENERIC_WRITE = 0x40000000
     FILE_SHARE_READ = 0x00000001
     FILE_SHARE_WRITE = 0x00000002
@@ -138,6 +139,37 @@ def _windows_lock_held(lock_path: Path) -> bool:
             ("hEvent", wintypes.HANDLE),
         ]
 
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.LockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(OVERLAPPED),
+    ]
+    kernel32.LockFileEx.restype = wintypes.BOOL
+    kernel32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(OVERLAPPED),
+    ]
+    kernel32.UnlockFileEx.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
     handle = kernel32.CreateFileW(
         str(lock_path),
         GENERIC_WRITE,
@@ -147,7 +179,7 @@ def _windows_lock_held(lock_path: Path) -> bool:
         0,
         None,
     )
-    if handle == INVALID_HANDLE_VALUE:
+    if handle in (None, 0, INVALID_HANDLE_VALUE):
         return False
     try:
         overlapped = OVERLAPPED()
@@ -200,8 +232,26 @@ def _windows_exchange_invalid_pipe(pipe_name: str, timeout: float = 5.0) -> dict
     return result["payload"]
 
 
+def _config_enables_update_checks(root: Path) -> bool:
+    """Return True if an existing config.toml explicitly sets update_checks = true."""
+    cfg_path = root / "config.toml"
+    if not cfg_path.is_file():
+        return False
+    try:
+        for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if stripped.startswith("update_checks") and "=" in stripped:
+                return stripped.split("=", 1)[1].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
+
+
 def smoke_unix(exe: Path, root: Path, timeout: float) -> None:
     address = root / "cli.sock"
+    cadence_path = root / "update-cadence.toml"
+    cadence_existed = cadence_path.exists()
+    expect_no_cadence = not cadence_existed and not _config_enables_update_checks(root)
 
     probe = socket.socket(socket.AF_UNIX)
     try:
@@ -262,9 +312,13 @@ def smoke_unix(exe: Path, root: Path, timeout: float) -> None:
         )
         assert duplicate.returncode == 0, "Duplicate GUI launch should delegate and exit"
         assert process.poll() is None
+        if expect_no_cadence:
+            assert not cadence_path.exists(), (
+                f"Default-off resident unexpectedly created {cadence_path}"
+            )
         print(
             "Packaged tray/plugin startup, private socket rejection, 0700 storage, "
-            "empty capture directory, duplicate-instance handling: PASS"
+            "empty capture directory, default-off update idle, duplicate-instance handling: PASS"
         )
     finally:
         # This smoke never requests a capture. Terminate ONLY the child it launched.
@@ -278,6 +332,9 @@ def smoke_unix(exe: Path, root: Path, timeout: float) -> None:
 
 def smoke_windows(exe: Path, root: Path, timeout: float) -> None:
     lock_path = root / "instance.lock"
+    cadence_path = root / "update-cadence.toml"
+    cadence_existed = cadence_path.exists()
+    expect_no_cadence = not cadence_existed and not _config_enables_update_checks(root)
     if _windows_lock_held(lock_path):
         raise RuntimeError("An existing resident is running; quit it before this smoke test")
 
@@ -317,9 +374,13 @@ def smoke_windows(exe: Path, root: Path, timeout: float) -> None:
         )
         assert duplicate.returncode == 0, "Duplicate GUI launch should delegate and exit"
         assert process.poll() is None
+        if expect_no_cadence:
+            assert not cadence_path.exists(), (
+                f"Default-off resident unexpectedly created {cadence_path}"
+            )
         print(
             "Packaged tray/plugin startup, named-pipe rejection, private data directory, "
-            "duplicate-instance handling: PASS"
+            "default-off update idle, duplicate-instance handling: PASS"
         )
     finally:
         # This smoke never requests a capture. Terminate ONLY the child it launched.

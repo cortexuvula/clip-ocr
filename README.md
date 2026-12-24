@@ -22,12 +22,12 @@ macOS 12+ is the deployment target. Linux has been exercised on Hyprland/wlroots
 
 ClipOCR checks for updates only when YOU ask it to (tray → **Check for updates…** or Settings), or — only if you enable it in Settings — automatically at most once a day. Checks never download or install anything on their own. When a newer version exists, ClipOCR notifies you and lets you either review the release notes or explicitly confirm an in-app signed update & restart.
 
-- Endpoint: `https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json` (fixed; redirects and update downloads are allowed only over HTTPS within `github.com` and GitHub's release-asset CDN hosts).
+- Endpoint: `https://github.com/cortexuvula/clip-ocr/releases/latest/download/latest.json` (fixed; both update checks and artifact downloads enforce HTTPS-only redirects restricted to `github.com/cortexuvula/clip-ocr/releases/download/` and GitHub's release-asset CDN hosts).
 - Zero telemetry: the check request carries nothing but the GET — no version, platform, or install identifier. GitHub sees your IP address; that is unavoidable.
-- Automatic checks: opt-in in Settings (**Check automatically (daily)**), default OFF, at most once per 24h, never during a capture, with 6h/12h/24h backoff after failures (persisting only local epoch timestamps in `update-cadence.toml`). Turn it off at any time in Settings.
-- User-confirmed Ed25519-signed self-update: supported on **macOS**, **Windows**, and **Linux AppImage**. Clicking **Install update & restart…** (or tray → **Update ClipOCR…**) opens a native confirmation dialog first; only after you confirm does ClipOCR download the release artifact, verify its Ed25519 (minisign) signature against the public key bundled in `tauri.conf.json`, install the update, and restart. On Linux `.deb`/`.rpm` (non-AppImage) installs, ClipOCR opens the GitHub release page in your browser instead.
-- Every failure (offline, proxy/TLS, 404, rate limit, malformed manifest, download error, signature verification failure, or install failure) is reported as a typed status — never as "up to date" — and never affects OCR.
-- The tray menu shows an `Updates:` status row; the action says `Check for updates…` and becomes `Update ClipOCR…` when a newer version is known.
+- Automatic checks: opt-in in Settings (**Check automatically for updates (daily)**), default OFF, at most once per 24h, never during a capture, with 6h/12h/24h backoff after failures (persisting only local epoch timestamps in `update-cadence.toml`). Turn it off at any time in Settings.
+- User-confirmed Ed25519-signed self-update: supported on **macOS** (universal `.app`), **Windows x64** (NSIS and MSI), and **Linux x64 AppImage**. Clicking **Install update & restart…** (or tray → **Update to vX.Y.Z…**) opens a native confirmation dialog first; only after you confirm does ClipOCR download the release artifact (with a **Cancel download** option while downloading), verify its Ed25519 (minisign) signature and signed version against the public key bundled in `src-tauri/tauri.conf.json`, install the update, and restart. On Linux `.deb`/`.rpm` (non-AppImage) or non-writable macOS installs, ClipOCR shows **Review update vX.Y.Z…** and opens the GitHub release page in your browser instead.
+- Every failure (offline, proxy/TLS, 404, rate limit, malformed manifest, download error, signature verification failure, or install failure) is reported as a typed status — never as "up to date" — and never affects OCR. Install failures preserve the known update metadata so you can retry directly or open the release notes.
+- The tray menu shows an `Updates:` status row; the action says `Check for updates…` and becomes `Update to vX.Y.Z…` (or `Review update vX.Y.Z…` when in-app install is unavailable) alongside a `Release notes…` item when a newer version is known.
 
 ## Build and run
 
@@ -166,7 +166,23 @@ xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=2 "$APP"
 ```
 
-Also test the downloaded/quarantined distributed artifact on a clean account. Tauri can notarize when explicitly supplied owner-managed signing/notarization environment variables; omit those variables for local builds. **No notarization submission is part of this implementation session.** Signing alone is not a Gatekeeper/notarization pass.
+Also test the downloaded/quarantined distributed artifact on a clean account. Tauri notarizes automatically when supplied owner-managed signing/notarization environment variables; omit those variables for local builds. Signing alone is not a Gatekeeper/notarization pass.
+
+### Automated release & signing pipeline
+
+Public releases are built and published by [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*` tag pushes or manual `workflow_dispatch`:
+
+- **Version syncing**: `src-tauri/Cargo.toml`, `Cargo.lock` (`name = "clipocr"`), and `src-tauri/tauri.conf.json` must all carry the exact `X.Y.Z` version matching tag `vX.Y.Z` (validated in `create-release` before any build starts).
+- **Draft-then-publish atomicity**: `create-release` removes any superseded draft for the same tag (refusing to touch published releases) and creates a draft pinned to `github.sha`. After `quality-gate` (formatting, clippy, tests, release verifier unit tests, and Linux tessdata mutation proof) passes, `build-release` builds and signs macOS universal (`.app.tar.gz` + `.dmg`, verified with `codesign --verify --deep --strict`, `xcrun stapler validate`, and `spctl --assess`), Windows x64 (NSIS + MSI), and Linux x64 (AppImage, `.deb`, `.rpm`) using `src-tauri/tauri.release.conf.json` (`bundle.createUpdaterArtifacts = true`).
+- **Pre-publish cryptographic verification**: `publish-release` checks out the repo and runs `scripts/verify_release_manifest.js` to verify every required updater artifact + `.sig` against `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` (including the signed `version:` trusted comment), validates the generated `latest.json` manifest (for stable releases), uploads `SHA256SUMS.txt`, and flips `draft: false` as the final step.
+- **Required GitHub Actions secrets**: `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), `BUILD_CERTIFICATE_BASE64`, `P12_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_KEY` (`.p8` contents), `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER`.
+- **Ed25519 updater key rotation**: keep the minisign private key backed up offline. Rotating `TAURI_SIGNING_PRIVATE_KEY` requires first shipping a transitional release signed with the old key whose `src-tauri/tauri.conf.json` embeds the new `plugins.updater.pubkey` (or publishing an explicit manual-upgrade release), because existing installs verify updates strictly against the embedded `pubkey`.
+- **Verifying downloaded installers**: each release ships `SHA256SUMS.txt`. Verify manual downloads with:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # macOS
+sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
+```
 
 ## Verification
 

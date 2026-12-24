@@ -1,5 +1,7 @@
 # macOS-first implementation verification
 
+> **Historical snapshot (v0.1.0):** This document records verification of the initial v0.1.0 macOS-first spike (`e423873`). Cross-platform Linux/Windows engines, runtime `ActivationPolicy::Accessory` (replacing static `LSUIElement`), and the signed self-update pipeline landed in later releases (v0.5.0+/v0.6.0+). See `README.md` and `.github/workflows/{ci,release}.yml` for current platform support and release checks.
+
 ## Scope
 
 Implemented from the complete rev-3 spec, starting at `e423873` (documentation-only repository). FerriScribe's two source files were read-only references. Implementation was isolated on `implement/macos-spike` before a local fast-forward of `main`. No PR, push, notarization submission, production probe, real desktop screenshot, current clipboard read, or external OCR service was used in verification.
