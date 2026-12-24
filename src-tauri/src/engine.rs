@@ -221,7 +221,7 @@ fn decode_qr_from_dynamic(img: &image::DynamicImage) -> Option<String> {
     decode_qr_from_gray(img.to_luma8())
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn decode_qr_from_captured(image: &CapturedImage) -> Option<String> {
     let decoded = decode_captured_image(image).ok()?;
     decode_qr_from_dynamic(&decoded)

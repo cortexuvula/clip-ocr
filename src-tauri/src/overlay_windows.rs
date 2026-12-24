@@ -226,6 +226,9 @@ impl Drop for ScreenDcGuard {
     }
 }
 
+/// Borrowed bright/dimmed frozen BGRA backing layers for a monitor scratch DIB.
+type FrozenLayerSlices<'a> = (&'a [[u8; 4]], &'a [[u8; 4]]);
+
 /// Per-window render scratch: a DIB sized to the monitor plus a DPI-scaled
 /// readout font, reused for every layered update during the drag.
 struct Scratch {
@@ -350,7 +353,7 @@ impl Scratch {
 
     /// Split-borrow the DIB slice alongside the optional frozen bright/dimmed
     /// BGRA backing layers.
-    fn pixels_and_frozen(&mut self) -> (&mut [[u8; 4]], Option<(&[[u8; 4]], &[[u8; 4]])>) {
+    fn pixels_and_frozen(&mut self) -> (&mut [[u8; 4]], Option<FrozenLayerSlices<'_>>) {
         // SAFETY: `self.base` points to the Win32 DIB memory, completely
         // disjoint from the heap Vecs in `frozen_bright` / `frozen_dimmed`.
         let px = unsafe {
@@ -1221,17 +1224,16 @@ impl Win32RegionSelector {
         if screen_dc.0.is_invalid() {
             return Err(Failure::Capture);
         }
-        for idx in 0..monitor_count {
+        for (idx, layer_slot) in mon_layers.iter_mut().enumerate().take(monitor_count) {
             let mon = shared.borrow().monitors[idx];
             let (mon_w, mon_h) = valid_monitor_dimensions(mon.rect).ok_or(Failure::Capture)?;
             // Allocate render scratch BEFORE creating the window; fail fast
             // with Failure::Capture instead of entering an invisible 120 s
             // modal pump if GDI allocation fails.
             // SAFETY: screen DC validated above; monitor dimensions > 0.
-            let scratch = unsafe {
-                Scratch::new(screen_dc.0, mon_w, mon_h, mon.scale, mon_layers[idx].take())
-            }
-            .ok_or(Failure::Capture)?;
+            let scratch =
+                unsafe { Scratch::new(screen_dc.0, mon_w, mon_h, mon.scale, layer_slot.take()) }
+                    .ok_or(Failure::Capture)?;
             // SAFETY: class registered above; ex-style/tool/topmost keeps
             // the overlay off the taskbar and above normal windows.
             let hwnd = unsafe {
