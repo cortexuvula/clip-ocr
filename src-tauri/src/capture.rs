@@ -399,7 +399,18 @@ fn parse_file_uri(uri: &str) -> Option<PathBuf> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    decoded.starts_with('/').then(|| PathBuf::from(decoded))
+    if !decoded.starts_with('/') {
+        return None;
+    }
+    let path = PathBuf::from(decoded);
+    // Reject any `..` path traversal component (including percent-encoded %2e%2e).
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
 }
 
 /// Single-connection `org.freedesktop.portal.Screenshot` client via PyGObject
@@ -559,18 +570,84 @@ fn capture_linux_png() -> Result<Vec<u8>, CaptureError> {
     }
 }
 
-/// Interactive Wayland screenshot via `org.freedesktop.portal.Screenshot`
-/// driven over a single persistent session D-Bus connection (`python3 -B` +
-/// `gi.repository.Gio`/`GLib`, zero new crate dependencies). Subscribes to the
-/// unicast `Request.Response` signal on the same connection BEFORE invoking
-/// `Screenshot`, bounds waits by `deadline`, and immediately unlinks the
-/// returned temp file.
-#[cfg(target_os = "linux")]
-fn capture_via_portal(deadline: Duration) -> Result<Vec<u8>, CaptureError> {
+/// Open, validate, read, and ONLY THEN unlink a portal-returned screenshot
+/// file. Never unlinks symlinks, FIFOs, foreign-owned files, oversized files,
+/// non-PNGs, or paths replaced between open and unlink.
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn read_and_remove_portal_file(path: &std::path::Path) -> Result<Vec<u8>, CaptureError> {
+    // SAFETY: geteuid takes no arguments and has no memory preconditions.
+    read_and_remove_portal_file_for_uid(path, unsafe { libc::geteuid() })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn read_and_remove_portal_file_for_uid(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> Result<Vec<u8>, CaptureError> {
     use std::{
         fs::OpenOptions,
         io::Read,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    // O_NOFOLLOW rejects symlinks; O_NONBLOCK prevents blocking indefinitely if
+    // a tampered/buggy reply points to a FIFO.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    if !meta.is_file()
+        || meta.uid() != expected_uid
+        || meta.len() == 0
+        || meta.len() > MAX_BYTES as u64
+    {
+        return Err(CaptureError::Failed(Failure::Capture));
+    }
+    let mut bytes = Vec::new();
+    Read::take(&file, MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(CaptureError::Failed(Failure::Capture));
+    }
+    if !crate::geometry::is_png(&bytes) {
+        return Err(CaptureError::Failed(Failure::InvalidPng));
+    }
+    // Keep `file` open across lstat+unlink so the kernel cannot reuse
+    // (dev, ino) while we verify the path still refers to the validated file.
+    match std::fs::symlink_metadata(path) {
+        Ok(lmeta)
+            if !lmeta.file_type().is_symlink()
+                && lmeta.is_file()
+                && lmeta.dev() == meta.dev()
+                && lmeta.ino() == meta.ino() =>
+        {
+            crate::storage::RemoveOnDrop(path.to_path_buf())
+                .remove()
+                .map_err(CaptureError::Failed)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(CaptureError::Failed(Failure::UnsafeStorage)),
+    }
+    drop(file);
+    Ok(bytes)
+}
+
+/// Interactive Wayland screenshot via `org.freedesktop.portal.Screenshot`
+/// driven over a single persistent session D-Bus connection (`python3 -B` +
+/// `gi.repository.Gio`/`GLib`, zero new crate dependencies). Subscribes to the
+/// unicast `Request.Response` signal on the same connection BEFORE invoking
+/// `Screenshot`, bounds waits by `deadline`, and unlinks the returned temp file
+/// only after validating it is a regular user-owned PNG.
+#[cfg(target_os = "linux")]
+fn capture_via_portal(deadline: Duration) -> Result<Vec<u8>, CaptureError> {
+    use std::{
+        io::Read,
         process::{Command, Stdio},
         thread,
         time::Instant,
@@ -618,31 +695,7 @@ fn capture_via_portal(deadline: Duration) -> Result<Vec<u8>, CaptureError> {
     }
     let stdout = String::from_utf8_lossy(&stdout_buf);
     let path = parse_portal_response(&stdout)?;
-    let cleanup = crate::storage::RemoveOnDrop(path.clone());
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
-    let meta = file
-        .metadata()
-        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() > MAX_BYTES as u64
-    {
-        return Err(CaptureError::Failed(Failure::Capture));
-    }
-    let mut bytes = Vec::new();
-    let read_result = file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes);
-    // Unlink immediately after reading (even if read failed).
-    cleanup.remove().map_err(CaptureError::Failed)?;
-    read_result.map_err(|_| CaptureError::Failed(Failure::Capture))?;
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(CaptureError::Failed(Failure::Capture));
-    }
-    if !crate::geometry::is_png(&bytes) {
-        return Err(CaptureError::Failed(Failure::InvalidPng));
-    }
-    Ok(bytes)
+    read_and_remove_portal_file(&path)
 }
 
 /// Classify `slurp`'s exit status and outputs: user abort (exit 1 with
@@ -676,54 +729,163 @@ fn classify_slurp_output(
     Ok(crate::geometry::slurp_geometry_string(rect))
 }
 
-/// Run `slurp` for interactive region selection on Wayland (wlroots). Prints
-/// the selected geometry as `x,y WxH` used by `grim -g`. A cancelled or empty
-/// selection maps to [`CaptureError::Cancelled`]; a slurp that is not present
-/// or exits abnormally maps to [`CaptureError::Failed`].
-#[cfg(target_os = "linux")]
-fn slurp_geometry() -> Result<String, CaptureError> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+const STDERR_CAPTURE_CAP: usize = 8192;
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+const SLURP_STDOUT_CAP: usize = 4096;
+
+/// Drain a pipe to EOF while retaining at most the first `cap` bytes in memory,
+/// preventing both pipe-full deadlocks and premature `SIGPIPE`.
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn drain_bounded_head(mut reader: impl std::io::Read, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap {
+            let take = (cap - kept.len()).min(n);
+            kept.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(kept)
+}
+
+/// Drain a pipe to EOF while retaining at most the last `cap` bytes in memory,
+/// so verbose Wayland/Mesa/X11 stderr logs (> 64 KiB) never deadlock the child
+/// and the final error/cancellation line stays available for classification.
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn drain_bounded_tail(mut reader: impl std::io::Read, cap: usize) -> Vec<u8> {
+    use std::collections::VecDeque;
+    if cap == 0 {
+        let mut chunk = [0u8; 4096];
+        while matches!(reader.read(&mut chunk), Ok(n) if n > 0) {}
+        return Vec::new();
+    }
+    let mut kept = VecDeque::with_capacity(cap.min(4096));
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if slice.len() >= cap {
+                    kept.clear();
+                    kept.extend(&slice[slice.len() - cap..]);
+                } else {
+                    let overflow = (kept.len() + slice.len()).saturating_sub(cap);
+                    if overflow > 0 {
+                        kept.drain(..overflow);
+                    }
+                    kept.extend(slice);
+                }
+            }
+        }
+    }
+    kept.into_iter().collect()
+}
+
+/// Wait up to `window` for a pipe-draining helper thread to finish before
+/// detaching it, so a grandchild that inherited a write end cannot hang capture.
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn join_with_detach_window<T>(handle: std::thread::JoinHandle<T>, window: Duration) -> Option<T> {
+    let started = std::time::Instant::now();
+    while !handle.is_finished() && started.elapsed() < window {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        handle.join().ok()
+    } else {
+        None
+    }
+}
+
+/// Execute a `slurp`-compatible command while concurrently draining BOTH stdout
+/// and stderr (with bounded memory caps) so > 64 KiB of verbose stderr cannot
+/// deadlock the child before exit.
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn run_slurp_command(
+    mut cmd: std::process::Command,
+    deadline: Duration,
+) -> Result<String, CaptureError> {
+    use std::process::Stdio;
     let mut child = ChildGuard(
-        Command::new("slurp")
-            .args(["-f", "%x,%y %wx%h"])
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| CaptureError::Failed(Failure::Capture))?,
     );
+    let stdout = child
+        .0
+        .stdout
+        .take()
+        .ok_or(CaptureError::Failed(Failure::Capture))?;
+    let stderr = child.0.stderr.take();
+    let stdout_reader = std::thread::spawn(move || drain_bounded_head(stdout, SLURP_STDOUT_CAP));
+    let stderr_reader =
+        stderr.map(|err| std::thread::spawn(move || drain_bounded_tail(err, STDERR_CAPTURE_CAP)));
     let start = std::time::Instant::now();
     // slurp is interactive; wait for it to finish but bound the wait.
     let status = loop {
         match child.0.try_wait() {
             Ok(Some(status)) => break status,
             Err(_) => return Err(CaptureError::Failed(Failure::Capture)),
-            Ok(None) if start.elapsed() >= OVERLAY_SELECT_TIMEOUT => {
+            Ok(None) if start.elapsed() >= deadline => {
                 let _ = child.0.kill();
                 let _ = child.0.wait();
+                let killed_at = std::time::Instant::now();
+                let _ = join_with_detach_window(
+                    stdout_reader,
+                    READER_DETACH_WINDOW.saturating_sub(killed_at.elapsed()),
+                );
+                if let Some(handle) = stderr_reader {
+                    let _ = join_with_detach_window(
+                        handle,
+                        READER_DETACH_WINDOW.saturating_sub(killed_at.elapsed()),
+                    );
+                }
                 return Err(CaptureError::Failed(Failure::Timeout));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    let mut stdout_buf = Vec::new();
-    child
-        .0
-        .stdout
-        .take()
-        .ok_or(CaptureError::Failed(Failure::Capture))?
-        .take(4096)
-        .read_to_end(&mut stdout_buf)
-        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
-    let mut stderr_buf = Vec::new();
-    if let Some(stderr) = child.0.stderr.take() {
-        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
-    }
     drop(child);
+    let done_at = std::time::Instant::now();
+    let stdout_buf = join_with_detach_window(stdout_reader, READER_DETACH_WINDOW)
+        .ok_or(CaptureError::Failed(Failure::Capture))?
+        .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+    let stderr_buf = stderr_reader
+        .and_then(|handle| {
+            join_with_detach_window(
+                handle,
+                READER_DETACH_WINDOW.saturating_sub(done_at.elapsed()),
+            )
+        })
+        .unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_buf);
     let stderr = String::from_utf8_lossy(&stderr_buf);
     classify_slurp_output(status.code(), &stdout, &stderr)
+}
+
+/// Run `slurp` for interactive region selection on Wayland (wlroots). Prints
+/// the selected geometry as `x,y WxH` used by `grim -g`. A cancelled or empty
+/// selection maps to [`CaptureError::Cancelled`]; a slurp that is not present
+/// or exits abnormally maps to [`CaptureError::Failed`].
+#[cfg(target_os = "linux")]
+fn slurp_geometry() -> Result<String, CaptureError> {
+    let mut cmd = std::process::Command::new("slurp");
+    cmd.args(["-f", "%x,%y %wx%h"]);
+    run_slurp_command(cmd, OVERLAY_SELECT_TIMEOUT)
 }
 
 /// Synchronous child ownership is deliberate: Drop kills AND reaps before file
@@ -902,6 +1064,14 @@ fn capture_via_pipe_with_classifier(
         .stdout
         .take()
         .ok_or(CaptureError::Failed(Failure::Capture))?;
+    // Drain stderr concurrently with a bounded tail buffer so verbose
+    // Wayland/Mesa/X11 diagnostics (> 64 KiB) cannot deadlock the child while
+    // we wait for stdout EOF / exit.
+    let stderr_reader = child
+        .0
+        .stderr
+        .take()
+        .map(|err| thread::spawn(move || drain_bounded_tail(err, STDERR_CAPTURE_CAP)));
     // Bounded read on a helper thread: a hung child must not pin the deadline
     // loop below, and killing the child closes the pipe and unblocks this read.
     let reader = thread::spawn(move || {
@@ -918,22 +1088,25 @@ fn capture_via_pipe_with_classifier(
         }
         if start.elapsed() >= deadline {
             // Terminate + reap before returning. The killed child's closed
-            // handle usually lets the reader finish on its own — but a
-            // grandchild that inherited the stdout WRITE end can keep the
-            // pipe open indefinitely, and joining it would pin this thread
-            // (and Pipeline::in_flight) until restart. Poll briefly, then
-            // detach: never join unconditionally.
+            // handle usually lets the readers finish on their own — but a
+            // grandchild that inherited a pipe WRITE end can keep it open
+            // indefinitely, and joining it would pin this thread (and
+            // Pipeline::in_flight) until restart. Poll briefly, then detach.
             let _ = child.0.kill();
             child
                 .0
                 .wait()
                 .map_err(|_| CaptureError::Failed(Failure::Capture))?;
             let killed_at = Instant::now();
-            while !reader.is_finished() && killed_at.elapsed() < READER_DETACH_WINDOW {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if reader.is_finished() {
-                let _ = reader.join();
+            let _ = join_with_detach_window(
+                reader,
+                READER_DETACH_WINDOW.saturating_sub(killed_at.elapsed()),
+            );
+            if let Some(handle) = stderr_reader {
+                let _ = join_with_detach_window(
+                    handle,
+                    READER_DETACH_WINDOW.saturating_sub(killed_at.elapsed()),
+                );
             }
             return Err(CaptureError::Failed(Failure::Timeout));
         }
@@ -947,6 +1120,9 @@ fn capture_via_pipe_with_classifier(
             .0
             .wait()
             .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+        if let Some(handle) = stderr_reader {
+            let _ = join_with_detach_window(handle, READER_DETACH_WINDOW);
+        }
         return Err(CaptureError::Failed(Failure::Capture));
     }
     // The child may still be running after closing stdout; bound its exit with
@@ -961,21 +1137,22 @@ fn capture_via_pipe_with_classifier(
                     .0
                     .wait()
                     .map_err(|_| CaptureError::Failed(Failure::Capture))?;
+                if let Some(handle) = stderr_reader {
+                    let _ = join_with_detach_window(handle, READER_DETACH_WINDOW);
+                }
                 return Err(CaptureError::Failed(Failure::Timeout));
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
         }
     };
+    drop(child);
+    let stderr_buf = stderr_reader
+        .and_then(|handle| join_with_detach_window(handle, READER_DETACH_WINDOW))
+        .unwrap_or_default();
     if !status.success() {
-        let mut stderr_buf = Vec::new();
-        if let Some(stderr) = child.0.stderr.take() {
-            let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
-        }
-        drop(child);
         let stderr = String::from_utf8_lossy(&stderr_buf);
         return Err(classify_error(status.code(), &stderr));
     }
-    drop(child);
     read_result.map_err(|_| CaptureError::Failed(Failure::Capture))?;
     if bytes.is_empty() {
         return Err(CaptureError::Failed(Failure::Capture));
@@ -1306,6 +1483,140 @@ mod tests {
             Err(CaptureError::Failed(Failure::Capture))
         ));
     }
+
+    #[test]
+    fn portal_file_validation_never_unlinks_rejected_paths_and_unlinks_valid_png() {
+        let root = tempfile::tempdir().unwrap();
+        let png = synthetic_png();
+
+        // 1. Valid user-owned regular PNG is read and unlinked.
+        let valid = root.path().join("valid.png");
+        std::fs::write(&valid, &png).unwrap();
+        let bytes = read_and_remove_portal_file(&valid).unwrap();
+        assert_eq!(bytes, png);
+        assert!(!valid.exists(), "valid portal PNG must be unlinked");
+
+        // 2. Symlink is rejected and neither the symlink nor its target is unlinked.
+        let target = root.path().join("target.png");
+        std::fs::write(&target, &png).unwrap();
+        let link = root.path().join("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_and_remove_portal_file(&link),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(target.exists());
+
+        // 3. FIFO is rejected without blocking and is NOT unlinked.
+        let fifo = root.path().join("pipe.png");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_and_remove_portal_file(&fifo),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(std::fs::symlink_metadata(&fifo).is_ok());
+
+        // 4. Non-PNG file is rejected with InvalidPng and is NOT unlinked.
+        let non_png = root.path().join("notes.txt");
+        std::fs::write(&non_png, b"not a png").unwrap();
+        assert!(matches!(
+            read_and_remove_portal_file(&non_png),
+            Err(CaptureError::Failed(Failure::InvalidPng))
+        ));
+        assert!(non_png.exists());
+
+        // 5. Empty file is rejected and is NOT unlinked.
+        let empty = root.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            read_and_remove_portal_file(&empty),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(empty.exists());
+
+        // 6. Oversized file (> MAX_BYTES) is rejected and is NOT unlinked.
+        let oversized = root.path().join("huge.png");
+        let f = std::fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_BYTES as u64 + 1).unwrap();
+        drop(f);
+        assert!(matches!(
+            read_and_remove_portal_file(&oversized),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(oversized.exists());
+
+        // 7. Foreign-owned file (uid mismatch) is rejected and is NOT unlinked.
+        let foreign = root.path().join("foreign.png");
+        std::fs::write(&foreign, &png).unwrap();
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        assert!(matches!(
+            read_and_remove_portal_file_for_uid(&foreign, wrong_uid),
+            Err(CaptureError::Failed(Failure::Capture))
+        ));
+        assert!(foreign.exists());
+    }
+
+    #[test]
+    fn piped_capture_drains_large_stderr_without_deadlock_and_preserves_classifier_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let png = synthetic_png();
+        let source = root.path().join("synthetic.png");
+        std::fs::write(&source, &png).unwrap();
+
+        // Write 128 KiB (> 64 KiB pipe buffer) to stderr BEFORE writing PNG to stdout.
+        let bytes = capture_via_pipe_with_classifier(
+            Duration::from_secs(5),
+            || {
+                let mut c = std::process::Command::new("/usr/bin/perl");
+                c.arg("-e")
+                    .arg("print STDERR 'W' x 131072; open(my $f, '<', $ARGV[0]) or die; binmode $f; local $/; binmode STDOUT; print STDOUT <$f>;")
+                    .arg(&source);
+                Ok(c)
+            },
+            classify_maim_error,
+        )
+        .unwrap();
+        assert_eq!(bytes, png);
+
+        // Write 128 KiB of noise to stderr followed by maim's cancel line: must
+        // neither deadlock nor lose the trailing cancellation message.
+        let cancelled = capture_via_pipe_with_classifier(
+            Duration::from_secs(5),
+            || {
+                let mut c = std::process::Command::new("/usr/bin/perl");
+                c.arg("-e")
+                    .arg("print STDERR 'X' x 131072; print STDERR \"Selection was cancelled.\\n\"; exit 1;");
+                Ok(c)
+            },
+            classify_maim_error,
+        );
+        assert!(matches!(cancelled, Err(CaptureError::Cancelled)));
+    }
+
+    #[test]
+    fn slurp_command_drains_large_stderr_without_deadlock() {
+        // Write 128 KiB to stderr BEFORE emitting valid slurp geometry on stdout.
+        let mut ok_cmd = std::process::Command::new("/usr/bin/perl");
+        ok_cmd
+            .arg("-e")
+            .arg("print STDERR 'D' x 131072; print STDOUT \"10,20 300x200\\n\";");
+        assert_eq!(
+            run_slurp_command(ok_cmd, Duration::from_secs(5)).unwrap(),
+            "10,20 300x200"
+        );
+
+        // Write 128 KiB to stderr followed by slurp's cancellation line on exit 1.
+        let mut cancel_cmd = std::process::Command::new("/usr/bin/perl");
+        cancel_cmd
+            .arg("-e")
+            .arg("print STDERR 'D' x 131072; print STDERR \"selection cancelled\\n\"; exit 1;");
+        assert!(matches!(
+            run_slurp_command(cancel_cmd, Duration::from_secs(5)),
+            Err(CaptureError::Cancelled)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1486,11 +1797,20 @@ mod cross_platform_tests {
             parse_file_uri("file://localhost/tmp/shot.png"),
             Some(PathBuf::from("/tmp/shot.png"))
         );
-        // Reject non-local hosts, wrong schemes, NUL escapes, truncated escapes.
+        // Reject non-local hosts, wrong schemes, NUL escapes, truncated escapes,
+        // and `..` path traversal components (literal or percent-encoded).
         assert_eq!(parse_file_uri("file://evil.example/tmp/shot.png"), None);
         assert_eq!(parse_file_uri("https://example.com/shot.png"), None);
         assert_eq!(parse_file_uri("file:///tmp/bad%00.png"), None);
         assert_eq!(parse_file_uri("file:///tmp/bad%2"), None);
+        assert_eq!(parse_file_uri("file:///tmp/../etc/passwd"), None);
+        assert_eq!(parse_file_uri("file:///tmp/%2e%2e/etc/passwd"), None);
+        assert_eq!(parse_file_uri("file:///tmp/.."), None);
+        // Normal filenames containing ".." inside a component stay allowed.
+        assert_eq!(
+            parse_file_uri("file:///tmp/shot..1.png"),
+            Some(PathBuf::from("/tmp/shot..1.png"))
+        );
 
         // Structured portal helper outputs.
         assert_eq!(

@@ -1,63 +1,124 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipOCR</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ClipOCR</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
 <body>
 <main id="settings" hidden>
-  <h1>ClipOCR <small id="version"></small></h1>
-  <p>Screen text → clipboard. On-device OCR, no history.</p>
+  <header class="page-header">
+    <h1>ClipOCR <small id="version"></small></h1>
+    <p class="subtitle">Screen text → clipboard. On-device OCR, no history.</p>
+  </header>
+
   <form id="form">
-    <div class="field">
-      <label for="hotkey" id="hotkey-label">Global shortcut</label>
-      <div class="hotkey-row">
-        <input id="hotkey" autocomplete="off" required placeholder="Ctrl+Alt+X">
-        <button type="button" id="hotkey-record" aria-pressed="false">Record shortcut</button>
+    <fieldset id="settings-fields" class="settings-fields" disabled>
+      <section class="card" aria-labelledby="section-capture-heading">
+        <h2 id="section-capture-heading">Capture &amp; OCR</h2>
+
+        <div class="field">
+          <label for="hotkey" id="hotkey-label">Global shortcut</label>
+          <div class="hotkey-row">
+            <input id="hotkey" autocomplete="off" aria-describedby="hotkey-preview hotkey-hint">
+            <button type="button" id="hotkey-record" aria-pressed="false">Record shortcut</button>
+          </div>
+          <span class="hint preview-hint" id="hotkey-preview"></span>
+          <span class="hint" id="hotkey-hint">Press Record to capture a key combo, Backspace while recording to reset, or leave blank for default.</span>
+        </div>
+
+        <div class="field" id="engine-field">
+          <label for="engine" id="engine-label">OCR engine</label>
+          <select id="engine" hidden></select>
+          <p id="engine-readonly" class="readonly-value" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="language">Recognition language</label>
+          <select id="language"></select>
+        </div>
+
+        <div class="field" id="secondary-languages-row">
+          <div class="field-header">
+            <span class="field-label" id="secondary-languages-label">Secondary languages (optional)</span>
+            <span class="secondary-summary" id="secondary-languages-summary"></span>
+          </div>
+          <div id="secondary-languages-chips" class="chip-list" aria-live="polite" hidden></div>
+          <div id="secondary-languages" class="checkbox-list" role="group" aria-labelledby="secondary-languages-label" aria-describedby="secondary-languages-hint"></div>
+          <span class="hint" id="secondary-languages-hint">Optional fallback languages tried alongside the primary language.</span>
+        </div>
+
+        <div class="field" id="min-confidence-row" hidden>
+          <div class="range-header">
+            <label for="min-confidence">Minimum confidence (Apple Vision)</label>
+            <output id="min-confidence-value" for="min-confidence">0.50</output>
+          </div>
+          <div class="range-row">
+            <input type="range" id="min-confidence" min="0" max="1" step="0.05" value="0.5" aria-describedby="min-confidence-hint">
+          </div>
+          <span class="hint" id="min-confidence-hint">Higher values reject uncertain OCR reads; 0.00 disables confidence gating.</span>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="section-behavior-heading">
+        <h2 id="section-behavior-heading">Behavior</h2>
+        <label class="check"><input type="checkbox" id="collapse"> <span>Collapse line breaks</span></label>
+        <label class="check"><input type="checkbox" id="login"> <span>Launch at login</span></label>
+      </section>
+
+      <section id="updates" class="card" aria-labelledby="section-updates-heading">
+        <h2 id="section-updates-heading">Updates</h2>
+        <div class="update-pref">
+          <label class="check"><input type="checkbox" id="updates-auto" aria-describedby="updates-disclosure"> <span>Check automatically for updates (daily)</span></label>
+          <p class="disclosure" id="updates-disclosure">When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. GitHub can see your IP address. The check does not send your app version, platform, an installation identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. &ldquo;Check for updates now&rdquo; makes one request even when automatic checks are off. Updates are only downloaded and installed after you confirm, and every package is verified with ClipOCR&rsquo;s embedded Ed25519 signing key before install.</p>
+        </div>
+        <div class="update-live">
+          <p id="update-status" role="status" aria-live="polite"></p>
+          <div class="update-actions">
+            <button type="button" id="update-check">Check for updates now</button>
+            <button type="button" id="update-install" hidden>Install update &amp; restart…</button>
+            <button type="button" id="update-review" hidden>Review update…</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="diagnostics" class="card" hidden aria-labelledby="section-status-heading">
+        <h2 id="section-status-heading">Status</h2>
+        <dl class="diag-list">
+          <dt>CLI IPC</dt><dd id="diag-ipc">—</dd>
+          <dt>Launch at login</dt><dd id="diag-autostart">—</dd>
+          <dt>Last capture</dt><dd id="diag-last-status">—</dd>
+          <dt id="diag-hotkey-error-label" hidden>Shortcut error</dt><dd id="diag-hotkey-error" hidden></dd>
+        </dl>
+        <div id="diag-permission-action" class="diag-action" hidden>
+          <p class="diag-action-note">Screen Recording permission is required to capture screen regions on macOS.</p>
+          <button type="button" id="open-screen-recording">Open Screen Recording Settings</button>
+        </div>
+      </section>
+    </fieldset>
+
+    <div class="save-bar">
+      <div class="save-row">
+        <button type="submit" id="save-button" class="btn-primary" disabled>Save settings</button>
+        <span id="dirty-indicator" class="dirty-badge" hidden>Unsaved changes</span>
       </div>
-    </div>
-    <label>OCR engine<select id="engine"><option value="macVision">Apple Vision (on-device)</option><option value="Tesseract">Tesseract (on-device)</option><option value="WinRT">Windows OCR (on-device)</option></select></label>
-    <label>Recognition language<select id="language" required></select></label>
-    <label for="secondary-languages">Secondary languages (optional)
-      <select id="secondary-languages" multiple size="3" aria-describedby="secondary-languages-hint"></select>
-      <span class="hint" id="secondary-languages-hint">Fallback languages tried alongside the primary language (Ctrl/Cmd+click to toggle).</span>
-    </label>
-    <label id="min-confidence-row" for="min-confidence" hidden>
-      <span>Minimum confidence (Apple Vision): <output id="min-confidence-value" for="min-confidence">0.50</output></span>
-      <span class="range-row">
-        <input type="range" id="min-confidence" min="0" max="1" step="0.05" value="0.5">
-      </span>
-    </label>
-    <label class="check"><input type="checkbox" id="collapse"> Collapse line breaks</label>
-    <label class="check"><input type="checkbox" id="login"> Launch at login</label>
-    <section id="updates">
-      <h2>Updates</h2>
-      <p id="update-status" role="status" aria-live="polite"></p>
-      <label class="check"><input type="checkbox" id="updates-auto" aria-describedby="updates-disclosure"> Check automatically for updates (daily)</label>
-      <p class="disclosure" id="updates-disclosure">When automatic checks are on, ClipOCR contacts github.com once a day to look for a new version. GitHub can see your IP address. The check does not send your app version, platform, an installation identifier, screenshots, recognized text or clipboard contents. Turning this off stops automatic checks. &ldquo;Check for updates now&rdquo; makes one request even when automatic checks are off. Updates are only downloaded and installed after you confirm, and every package is verified with ClipOCR&rsquo;s embedded Ed25519 signing key before install.</p>
-      <div class="update-actions">
-        <button type="button" id="update-check">Check for updates now</button>
-        <button type="button" id="update-install" hidden>Install update &amp; restart…</button>
-        <button type="button" id="update-review" hidden>Review update…</button>
-      </div>
-    </section>
-    <section id="diagnostics" hidden>
-      <h2>Status</h2>
-      <dl class="diag-list">
-        <dt>CLI IPC</dt><dd id="diag-ipc">—</dd>
-        <dt>Launch at login</dt><dd id="diag-autostart">—</dd>
-        <dt>Last capture</dt><dd id="diag-last-status">—</dd>
-        <dt id="diag-hotkey-error-label" hidden>Shortcut error</dt><dd id="diag-hotkey-error" hidden></dd>
-      </dl>
-    </section>
-    <div class="save-row">
-      <button type="submit">Save settings</button>
-      <p id="status" role="status" aria-live="polite"></p>
+      <p id="status" role="status" aria-live="polite">Loading settings…</p>
     </div>
   </form>
+
   <footer>Pixels never touch the clipboard. Copied text inherits OS clipboard syncing and clipboard-manager history. ClipOCR stores no OCR history.</footer>
 </main>
-<div id="progress" hidden role="status">Recognizing text…</div>
+
+<div id="progress" hidden role="status"><span id="progress-label">Recognizing text…</span></div>
+
 <main id="selftest" hidden>
   <h1>Interactive synthetic selftest</h1>
   <p>Requires a display and Screen Recording permission. Press Capture, drag ONLY over the sample text, then verify the outcome and clipboard. Do not capture private content.</p>
   <div class="sample">ClipOCR TEST 123<br>Offline text recognition</div>
-  <button id="test-capture">Capture sample region…</button><p id="test-status" role="status"></p>
+  <button type="button" id="test-capture" class="btn-primary">Capture sample region…</button>
+  <p id="test-status" role="status" aria-live="polite"></p>
 </main>
-</body></html>
+</body>
+</html>

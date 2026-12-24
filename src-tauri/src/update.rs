@@ -54,11 +54,13 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Manual redirect hops before giving up.
 const MAX_REDIRECT_HOPS: usize = 3;
 
-/// Redirect allowlist: github.com itself plus the hosts GitHub redirects
-/// release-asset downloads to (signed, expiring CDN URLs). Anything else —
-/// including http:// variants — is a typed failure, never followed.
-const REDIRECT_HOSTS: [&str; 3] = [
-    "github.com",
+/// Repository-scoped GitHub release download prefix. Any `github.com` URL
+/// must stay strictly under this prefix (never arbitrary repositories).
+const GITHUB_DOWNLOAD_PREFIX: &str = "https://github.com/cortexuvula/clip-ocr/releases/download/";
+
+/// CDN redirect hosts GitHub serves signed, expiring release assets from.
+/// Anything else — including http:// variants — is a typed failure, never followed.
+const CDN_REDIRECT_HOSTS: [&str; 2] = [
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
@@ -91,14 +93,24 @@ impl CheckReason {
     }
 }
 
-/// Strict `X.Y.Z` (three numeric components, nothing else). A prerelease
-/// suffix (`0.4.0-beta`) or any other shape does not parse — the manifest
-/// contract is exact.
+fn parse_version_component(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// Strict `X.Y.Z` (three numeric components without leading `+` or leading
+/// zeros, nothing else). A prerelease suffix (`0.4.0-beta`) or any other shape
+/// does not parse — the manifest contract is exact.
 pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     let mut parts = s.split('.');
-    let x = parts.next()?.parse().ok()?;
-    let y = parts.next()?.parse().ok()?;
-    let z = parts.next()?.parse().ok()?;
+    let x = parse_version_component(parts.next()?)?;
+    let y = parse_version_component(parts.next()?)?;
+    let z = parse_version_component(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -172,11 +184,19 @@ pub enum CheckOutcome {
     Available { latest: String, notes_url: String },
 }
 
-/// Is `url` an HTTPS URL on one of the allowlisted GitHub release/CDN hosts?
+/// Is `url` an HTTPS URL under ClipOCR's GitHub releases download path or one
+/// of the allowlisted GitHub release CDN hosts?
 pub fn is_allowed_download_url(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix(GITHUB_DOWNLOAD_PREFIX) {
+        return !rest.is_empty()
+            && !rest.contains("..")
+            && !rest.contains('\\')
+            && !rest.starts_with('/');
+    }
     if let Some(rest) = url.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
-        return REDIRECT_HOSTS.contains(&host);
+        if let Some((host, path)) = rest.split_once('/') {
+            return CDN_REDIRECT_HOSTS.contains(&host) && !path.is_empty();
+        }
     }
     false
 }
@@ -300,6 +320,8 @@ pub struct Cadence {
     pub failures: u32,
     /// A `Retry-After` longer than the standard backoff extends the wait.
     pub retry_after_override: Option<Duration>,
+    /// Single jitter drawn once per cadence window (never re-rolled on ticks).
+    pub jitter: Duration,
 }
 
 impl Cadence {
@@ -316,14 +338,19 @@ impl Cadence {
         backoff
     }
 
-    /// Whether an AUTOMATIC check is due NOW. Never while a check is in
-    /// flight or a capture/OCR lease is held (defer, do not catch up).
-    /// Jitter only ever ADDS delay, so the 24h minimum holds. All
-    /// deadline arithmetic is checked: an `Instant + Duration` sum that
-    /// does not fit defers the check (returns false) instead of panicking
-    /// — a panic in the resident tick loop would kill periodic checks
-    /// until restart.
-    pub fn due(
+    /// Whether an AUTOMATIC check is due NOW using this window's persisted
+    /// `self.jitter`.
+    pub fn due(&self, now: Instant, check_in_flight: bool, capture_busy: bool) -> bool {
+        self.due_with_jitter(now, self.jitter, check_in_flight, capture_busy)
+    }
+
+    /// Whether an AUTOMATIC check is due NOW for an explicit `jitter`. Never
+    /// while a check is in flight or a capture/OCR lease is held (defer, do
+    /// not catch up). Jitter only ever ADDS delay, so the 24h minimum holds.
+    /// All deadline arithmetic is checked: an `Instant + Duration` sum that
+    /// does not fit defers the check (returns false) instead of panicking — a
+    /// panic in the resident tick loop would kill periodic checks until restart.
+    pub fn due_with_jitter(
         &self,
         now: Instant,
         jitter: Duration,
@@ -527,9 +554,12 @@ pub const MANUAL_REQUEST_WINDOW: Duration = Duration::from_secs(30);
 /// Resident-side manager. The check itself is single-flighted through the
 /// SAME [`InFlightGuard`] machinery the capture pipeline uses.
 pub struct UpdateManager {
-    inner: Mutex<ManagerInner>,
+    inner: Arc<Mutex<ManagerInner>>,
     /// In-flight flag for the CHECK (not the capture).
     check_flag: Arc<AtomicBool>,
+    /// True while the native update confirmation dialog is open; suppresses
+    /// concurrent ticks so `Available` cannot transition while awaiting user confirmation.
+    prompt_flag: Arc<AtomicBool>,
     transport: Arc<dyn UpdateTransport>,
     current_version: &'static str,
 }
@@ -545,7 +575,7 @@ impl UpdateManager {
         current_version: &'static str,
     ) -> Self {
         Self {
-            inner: Mutex::new(ManagerInner {
+            inner: Arc::new(Mutex::new(ManagerInner {
                 enabled,
                 status: if enabled {
                     UpdateStatus::NotChecked
@@ -561,13 +591,15 @@ impl UpdateManager {
                     last_success: None,
                     failures: 0,
                     retry_after_override: None,
+                    jitter: current_jitter(),
                 },
                 persisted_not_before: None,
                 state_path: None,
                 pending_manual: false,
                 last_started: None,
-            }),
+            })),
             check_flag: Arc::new(AtomicBool::new(false)),
+            prompt_flag: Arc::new(AtomicBool::new(false)),
             transport,
             current_version,
         }
@@ -609,11 +641,20 @@ impl UpdateManager {
     pub fn set_enabled(&self, enabled: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.enabled = enabled;
-        // Only move toward NotChecked when nothing has been observed yet;
+        // Move between Off and NotChecked when nothing has been observed yet;
         // a known result stays visible (it is still true information).
         if enabled && inner.status == UpdateStatus::Off {
             inner.status = UpdateStatus::NotChecked;
+        } else if !enabled && inner.status == UpdateStatus::NotChecked {
+            inner.status = UpdateStatus::Off;
         }
+    }
+
+    /// Acquire the single-flight guard for the native update confirmation
+    /// dialog. While held, [`UpdateManager::tick`] defers all update checks so
+    /// the confirmed `Available` state cannot race or be clobbered.
+    pub fn acquire_confirmation_guard(&self) -> Option<InFlightGuard> {
+        InFlightGuard::acquire(&self.prompt_flag)
     }
 
     /// User asked for a check (tray / Settings). The network request is
@@ -636,14 +677,17 @@ impl UpdateManager {
         inner.pending_manual = true;
     }
 
-    /// Begin a user-confirmed download. Transitions `Available` ->
+    /// Begin a user-confirmed download. Transitions `Available { latest }` ->
     /// `Downloading { latest, percent: None }`; returns `false` if an install
-    /// is already in progress or no update is currently `Available`.
+    /// is already in progress, no update is currently `Available`, or `latest`
+    /// does not match the currently available version.
     pub fn begin_download(&self, latest: String) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(inner.status, UpdateStatus::Available { .. }) {
-            return false;
+        match &inner.status {
+            UpdateStatus::Available { latest: current } if *current == latest => {}
+            _ => return false,
         }
+        inner.pending_manual = false;
         inner.status = UpdateStatus::Downloading {
             latest,
             percent: None,
@@ -696,7 +740,7 @@ impl UpdateManager {
         }
         #[cfg(target_os = "linux")]
         {
-            std::env::var_os("APPIMAGE").is_some()
+            std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
@@ -728,13 +772,31 @@ impl UpdateManager {
             .clone()
     }
 
-    /// Resident tick: decide whether to START a check now. Returns the
-    /// guard holder when a check should run on a blocking thread.
-    pub fn tick(&self, now: Instant, jitter: Duration, capture_busy: bool) -> Option<CheckLease> {
-        // ANY check (manual or automatic) defers while a capture is
-        // active or another check is in flight — never compete with OCR.
+    /// Resident tick: decide whether to START a check now using the cadence
+    /// window's persisted jitter. Returns the guard holder when a check should
+    /// run on a blocking thread.
+    pub fn tick(&self, now: Instant, capture_busy: bool) -> Option<CheckLease> {
+        let jitter = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cadence
+            .jitter;
+        self.tick_with_jitter(now, jitter, capture_busy)
+    }
+
+    fn tick_with_jitter(
+        &self,
+        now: Instant,
+        jitter: Duration,
+        capture_busy: bool,
+    ) -> Option<CheckLease> {
+        // ANY check (manual or automatic) defers while a capture is active,
+        // a confirmation dialog is open, or another check is in flight — never
+        // compete with OCR or clobber a pending confirmation dialog.
         let in_flight = self.check_flag.load(Ordering::SeqCst);
-        if capture_busy || in_flight {
+        let prompt_open = self.prompt_flag.load(Ordering::SeqCst);
+        if capture_busy || in_flight || prompt_open {
             return None; // pending flags survive the deferral
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -753,7 +815,9 @@ impl UpdateManager {
         };
         let auto = inner.enabled
             && persisted_ready
-            && inner.cadence.due(now, jitter, in_flight, capture_busy);
+            && inner
+                .cadence
+                .due_with_jitter(now, jitter, in_flight, capture_busy);
         if !manual && !auto {
             return None;
         }
@@ -763,12 +827,16 @@ impl UpdateManager {
         inner.pending_manual = false;
         inner.last_started = Some(now);
         inner.status = UpdateStatus::Checking;
-        Some(CheckLease { _guard: guard })
+        Some(CheckLease {
+            inner: self.inner.clone(),
+            completed: AtomicBool::new(false),
+            _guard: guard,
+        })
     }
 
     /// Run the check (blocking thread, holding the [`CheckLease`]).
     /// Records the outcome; a failure is never recorded as up to date.
-    pub fn run_check(&self, _lease: &CheckLease, now_utc: SystemTime) {
+    pub fn run_check(&self, lease: &CheckLease, now_utc: SystemTime) {
         let result = check_once(self.transport.as_ref(), self.current_version);
         let now_epoch = now_utc
             .duration_since(UNIX_EPOCH)
@@ -778,6 +846,8 @@ impl UpdateManager {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let attempt = Instant::now();
             inner.persisted_not_before = None;
+            // Draw a fresh single jitter value for the NEXT cadence window.
+            inner.cadence.jitter = current_jitter();
             let persisted = match result {
                 Ok(CheckOutcome::UpToDate { latest }) => {
                     inner.status = UpdateStatus::UpToDate { latest };
@@ -821,6 +891,7 @@ impl UpdateManager {
                     }
                 }
             };
+            lease.completed.store(true, Ordering::SeqCst);
             inner.state_path.clone().map(|p| (p, persisted))
         };
         if let Some((path, persisted)) = to_persist {
@@ -830,9 +901,34 @@ impl UpdateManager {
 }
 
 /// Ownership token proving the single-flight guard is held; dropped when
-/// the blocking check finishes.
+/// the blocking check finishes. If dropped without [`UpdateManager::run_check`]
+/// completing (e.g. a panic inside the transport), recovers `UpdateManager`
+/// out of `Checking` into `Failed { Unavailable }` with backoff so the tick
+/// loop never spins.
 pub struct CheckLease {
+    inner: Arc<Mutex<ManagerInner>>,
+    completed: AtomicBool,
     _guard: InFlightGuard,
+}
+
+impl Drop for CheckLease {
+    fn drop(&mut self) {
+        if !self.completed.load(Ordering::SeqCst) {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.status == UpdateStatus::Checking {
+                let attempt = Instant::now();
+                inner.status = UpdateStatus::Failed {
+                    reason: CheckReason::Unavailable,
+                };
+                inner.notes_url = None;
+                inner.persisted_not_before = None;
+                inner.cadence.last_attempt = Some(attempt);
+                inner.cadence.failures = inner.cadence.failures.saturating_add(1);
+                inner.cadence.retry_after_override = None;
+                inner.cadence.jitter = current_jitter();
+            }
+        }
+    }
 }
 
 /// Small deterministic jitter in `[0, MAX_JITTER)` from wall-clock entropy
@@ -906,15 +1002,102 @@ impl UreqTransport {
     }
 }
 
-/// Parse a `Retry-After` header value (delay-seconds form) into a bounded
-/// [`Duration`] for [`HttpResponse::retry_after`]: values beyond
+/// Howard Hinnant's `days_from_civil` (inverse of `civil_from_days`).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
+/// epoch seconds. Rejects non-GMT zones, malformed fields, and invalid
+/// calendar dates (e.g. Feb 30, Apr 31).
+fn parse_imf_fixdate(s: &str) -> Option<u64> {
+    let (dow, rest) = s.split_once(", ")?;
+    if !matches!(dow, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun") {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+    if parts.len() != 5 || parts[4] != "GMT" {
+        return None;
+    }
+    if parts[0].len() != 2 || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if parts[2].len() != 4 || !parts[2].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = parts[2].parse().ok()?;
+    if year < 1970 {
+        return None;
+    }
+    let hms: Vec<&str> = parts[3].split(':').collect();
+    if hms.len() != 3
+        || hms
+            .iter()
+            .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hour: u64 = hms[0].parse().ok()?;
+    let min: u64 = hms[1].parse().ok()?;
+    let sec: u64 = hms[2].parse().ok()?;
+    if hour >= 24 || min >= 60 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 || civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    let epoch = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec.min(59))?;
+    Some(epoch)
+}
+
+/// Parse a `Retry-After` header value (delay-seconds or RFC 7231 IMF-fixdate)
+/// into a bounded [`Duration`] for [`HttpResponse::retry_after`]: values beyond
 /// [`MAX_RETRY_AFTER`] clamp to it, anything unparseable is `None` (the
 /// backoff ladder then governs on its own). The clamp lives HERE, at the
 /// transport, so no unbounded server value ever crosses into cadence
 /// `Instant` arithmetic.
 fn parse_retry_after(value: &str) -> Option<Duration> {
-    let secs: u64 = value.parse().ok()?;
-    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER.as_secs())))
+    parse_retry_after_at(value, SystemTime::now())
+}
+
+fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = trimmed.parse().ok()?;
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER.as_secs())));
+    }
+    let target_epoch = parse_imf_fixdate(trimmed)?;
+    let now_epoch = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let delta = target_epoch.saturating_sub(now_epoch);
+    Some(Duration::from_secs(delta.min(MAX_RETRY_AFTER.as_secs())))
 }
 
 impl UpdateTransport for UreqTransport {
@@ -1079,9 +1262,14 @@ mod tests {
         assert_eq!(parse_version("0.4"), None);
         assert_eq!(parse_version("0.4.0.1"), None);
         assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("+0.+7.+0"), None);
+        assert_eq!(parse_version("00.07.00"), None);
+        assert_eq!(parse_version("0.07.0"), None);
+        assert_eq!(parse_version("0.7.00"), None);
         assert_eq!(is_newer("0.4.0-beta", CURRENT), None);
         assert_eq!(is_newer("banana", CURRENT), None);
         assert_eq!(parse_version("0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_version("0.0.0"), Some((0, 0, 0)));
     }
 
     #[test]
@@ -1275,7 +1463,10 @@ mod tests {
         let hop = || {
             Ok(HttpResponse {
                 status: 302,
-                location: Some("https://github.com/again".into()),
+                location: Some(
+                    "https://github.com/cortexuvula/clip-ocr/releases/download/v0.4.0/latest.json"
+                        .into(),
+                ),
                 retry_after: None,
                 body: Vec::new(),
             })
@@ -1300,7 +1491,7 @@ mod tests {
         };
         // Initial GET + 3 redirect hops = 4 total requests -> succeeds.
         let t3 = FakeTransport::new(vec![
-            hop("https://github.com/hop1"),
+            hop("https://github.com/cortexuvula/clip-ocr/releases/download/v0.4.0/latest.json"),
             hop("https://objects.githubusercontent.com/hop2"),
             hop("https://release-assets.githubusercontent.com/hop3"),
             resp(200, ok_version("0.4.0")),
@@ -1316,8 +1507,8 @@ mod tests {
 
         // 4th redirect exceeds MAX_REDIRECT_HOPS -> fails closed after 4 requests.
         let t4 = FakeTransport::new(vec![
-            hop("https://github.com/hop1"),
-            hop("https://github.com/hop2"),
+            hop("https://github.com/cortexuvula/clip-ocr/releases/download/v0.4.0/hop1"),
+            hop("https://github.com/cortexuvula/clip-ocr/releases/download/v0.4.0/hop2"),
             hop("https://objects.githubusercontent.com/hop3"),
             hop("https://release-assets.githubusercontent.com/hop4"),
             resp(200, ok_version("0.4.0")),
@@ -1354,21 +1545,22 @@ mod tests {
             last_success: Some(launch),
             failures: 0,
             retry_after_override: None,
+            jitter: Duration::ZERO,
         };
         // Healthy cadence: exactly 24h after the last success, no sooner.
-        assert!(!c.due(
+        assert!(!c.due_with_jitter(
             launch + MIN_DELAY_AFTER_LAUNCH,
             Duration::ZERO,
             false,
             false
         ));
-        assert!(!c.due(
+        assert!(!c.due_with_jitter(
             launch + CHECK_INTERVAL - Duration::from_secs(1),
             Duration::ZERO,
             false,
             false
         ));
-        assert!(c.due(launch + CHECK_INTERVAL, Duration::ZERO, false, false));
+        assert!(c.due_with_jitter(launch + CHECK_INTERVAL, Duration::ZERO, false, false));
     }
 
     #[test]
@@ -1380,27 +1572,28 @@ mod tests {
             last_success: None,
             failures: 0,
             retry_after_override: None,
+            jitter: Duration::ZERO,
         };
-        assert!(!c.due(
+        assert!(!c.due_with_jitter(
             launch + Duration::from_secs(10),
             Duration::ZERO,
             false,
             false
         ));
-        assert!(!c.due(
+        assert!(!c.due_with_jitter(
             launch + MIN_DELAY_AFTER_LAUNCH - Duration::from_secs(1),
             Duration::ZERO,
             false,
             false
         ));
         // Jitter only ever ADDS delay.
-        assert!(!c.due(
+        assert!(!c.due_with_jitter(
             launch + MIN_DELAY_AFTER_LAUNCH,
             Duration::from_secs(60),
             false,
             false
         ));
-        assert!(c.due(
+        assert!(c.due_with_jitter(
             launch + MIN_DELAY_AFTER_LAUNCH + Duration::from_secs(60),
             Duration::from_secs(60),
             false,
@@ -1439,15 +1632,16 @@ mod tests {
             last_success: None,
             failures: 0,
             retry_after_override: None,
+            jitter: Duration::ZERO,
         };
         // Overdue by any measure (virtual now = 24h past the last
         // success), but a capture/OCR lease or a check in flight defers
         // it (no catch-up stacking).
         c.last_success = Some(launch);
         let now = launch + CHECK_INTERVAL;
-        assert!(!c.due(now, Duration::ZERO, true, false));
-        assert!(!c.due(now, Duration::ZERO, false, true));
-        assert!(c.due(now, Duration::ZERO, false, false));
+        assert!(!c.due(now, true, false));
+        assert!(!c.due(now, false, true));
+        assert!(c.due(now, false, false));
     }
 
     #[test]
@@ -1459,15 +1653,15 @@ mod tests {
             last_success: None,
             failures: 1,
             retry_after_override: None,
+            jitter: Duration::ZERO,
         };
         assert_eq!(c.effective_backoff(), BACKOFF_LADDER[0]); // 6h
         assert!(!c.due(
             launch + BACKOFF_LADDER[0] - Duration::from_secs(1),
-            Duration::ZERO,
             false,
             false
         ));
-        assert!(c.due(launch + BACKOFF_LADDER[0], Duration::ZERO, false, false));
+        assert!(c.due(launch + BACKOFF_LADDER[0], false, false));
 
         c.failures = 2;
         assert_eq!(c.effective_backoff(), BACKOFF_LADDER[1]); // 12h
@@ -1495,6 +1689,7 @@ mod tests {
             last_success: None,
             failures: 1,
             retry_after_override: Some(Duration::from_secs(u64::MAX)),
+            jitter: Duration::ZERO,
         };
         for elapsed in [
             Duration::ZERO,
@@ -1506,12 +1701,12 @@ mod tests {
         ] {
             let now = launch + elapsed;
             assert!(
-                !c.due(now, Duration::ZERO, false, false),
+                !c.due_with_jitter(now, Duration::ZERO, false, false),
                 "unrepresentable deadline must defer (elapsed {elapsed:?})"
             );
         }
         // Jitter on top of the unrepresentable deadline stays safe too.
-        assert!(!c.due(launch + MAX_JITTER, MAX_JITTER, false, false));
+        assert!(!c.due_with_jitter(launch + MAX_JITTER, MAX_JITTER, false, false));
     }
 
     #[test]
@@ -1535,10 +1730,11 @@ mod tests {
             last_success: None,
             failures: 1,
             retry_after_override: override_,
+            jitter: Duration::ZERO,
         };
         let now = launch + BACKOFF_LADDER[2] + MAX_JITTER;
-        assert!(!c.due(now, Duration::ZERO, false, false));
-        assert!(!c.due(now, MAX_JITTER, false, false));
+        assert!(!c.due_with_jitter(now, Duration::ZERO, false, false));
+        assert!(!c.due_with_jitter(now, MAX_JITTER, false, false));
     }
 
     #[test]
@@ -1559,12 +1755,49 @@ mod tests {
             parse_retry_after("604799"),
             Some(Duration::from_secs(604_799))
         );
-        // Ordinary values are unchanged.
+        // Trims surrounding whitespace and parses ordinary values.
         assert_eq!(parse_retry_after("7200"), Some(Duration::from_secs(7200)));
+        assert_eq!(
+            parse_retry_after("  3600 \t "),
+            Some(Duration::from_secs(3600))
+        );
+        // RFC 7231 IMF-fixdate support (future, past, far-future clamped).
+        let now = UNIX_EPOCH + Duration::from_secs(1_786_665_600); // 2026-08-14 00:00:00 GMT
+        assert_eq!(
+            parse_retry_after_at("Fri, 14 Aug 2026 02:00:00 GMT", now),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(
+            parse_retry_after_at("  Fri, 14 Aug 2026 00:05:00 GMT  ", now),
+            Some(Duration::from_secs(300))
+        );
+        // Past HTTP-date -> 0s delay.
+        assert_eq!(
+            parse_retry_after_at("Thu, 13 Aug 2026 23:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        // Far-future HTTP-date -> clamped to MAX_RETRY_AFTER (7 days).
+        assert_eq!(
+            parse_retry_after_at("Sat, 14 Nov 2026 00:00:00 GMT", now),
+            Some(MAX_RETRY_AFTER)
+        );
+        // Leap day valid in 2028, invalid in 2027.
+        assert!(parse_imf_fixdate("Tue, 29 Feb 2028 12:00:00 GMT").is_some());
+        assert_eq!(parse_imf_fixdate("Mon, 29 Feb 2027 12:00:00 GMT"), None);
         // Unparseable (or out of u64 range) stays None — the ladder
         // governs on its own.
-        for bad in ["soon", "", "-1", "1.5", "99999999999999999999"] {
-            assert_eq!(parse_retry_after(bad), None, "{bad:?}");
+        for bad in [
+            "soon",
+            "",
+            "   ",
+            "-1",
+            "+60",
+            "1.5",
+            "99999999999999999999",
+            "Fri, 14 Aug 2026 02:00:00 UTC",
+            "Fri, 31 Apr 2026 02:00:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after_at(bad, now), None, "{bad:?}");
         }
     }
 
@@ -1591,13 +1824,14 @@ mod tests {
             last_success: None,
             failures: 1,
             retry_after_override: Some(MAX_RETRY_AFTER),
+            jitter: Duration::ZERO,
         };
         assert_eq!(c.effective_backoff(), MAX_RETRY_AFTER);
         // Ladder top (24h) no longer governs; the clamped override does.
-        assert!(!c.due(launch + BACKOFF_LADDER[2], Duration::ZERO, false, false));
+        assert!(!c.due(launch + BACKOFF_LADDER[2], false, false));
         let just_under = MAX_RETRY_AFTER - Duration::from_secs(1);
-        assert!(!c.due(launch + just_under, Duration::ZERO, false, false));
-        assert!(c.due(launch + MAX_RETRY_AFTER, Duration::ZERO, false, false));
+        assert!(!c.due(launch + just_under, false, false));
+        assert!(c.due(launch + MAX_RETRY_AFTER, false, false));
     }
 
     // ---- manager state machine ----
@@ -1608,7 +1842,7 @@ mod tests {
         let m = UpdateManager::with_version(t.clone(), true, CURRENT);
         m.request_manual();
         let lease = m
-            .tick(Instant::now(), Duration::ZERO, false)
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
             .expect("manual check due");
         assert_eq!(m.status(), UpdateStatus::Checking);
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
@@ -1622,8 +1856,8 @@ mod tests {
         // Not due again until the 6h backoff elapses (failures = 1).
         let now = Instant::now();
         assert!(
-            !m.tick(now + Duration::from_secs(60), Duration::ZERO, false)
-                .is_some(),
+            m.tick_with_jitter(now + Duration::from_secs(60), Duration::ZERO, false)
+                .is_none(),
             "automatic re-check must respect the backoff ladder"
         );
     }
@@ -1642,7 +1876,7 @@ mod tests {
         let m = UpdateManager::with_version(t.clone(), true, CURRENT);
         m.request_manual();
         let lease = m
-            .tick(Instant::now(), Duration::ZERO, false)
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
             .expect("manual check starts");
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
         assert_eq!(
@@ -1663,12 +1897,12 @@ mod tests {
         // +3h: not due yet — the 6h ladder rung governs (a SHORTER
         // Retry-After does not shorten the wait).
         let at_3h = Instant::now() + Duration::from_secs(3 * 60 * 60);
-        assert!(m.tick(at_3h, Duration::ZERO, false).is_none());
+        assert!(m.tick_with_jitter(at_3h, Duration::ZERO, false).is_none());
         // +7h: due past the rung; the scripted SUCCESS clears failures
         // and the override.
         let at_7h = Instant::now() + Duration::from_secs(7 * 60 * 60);
         let lease2 = m
-            .tick(at_7h, Duration::ZERO, false)
+            .tick_with_jitter(at_7h, Duration::ZERO, false)
             .expect("auto check due at +7h");
         m.run_check(&lease2, SystemTime::UNIX_EPOCH);
         assert_eq!(
@@ -1689,11 +1923,13 @@ mod tests {
         // Manual request while not busy starts exactly one check.
         m.request_manual();
         let lease = m
-            .tick(Instant::now(), Duration::ZERO, false)
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
             .expect("manual check starts");
         // While in flight: a second manual request defers (no second lease).
         m.request_manual();
-        assert!(m.tick(Instant::now(), Duration::ZERO, false).is_none());
+        assert!(m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .is_none());
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
         drop(lease); // the resident drops the guard when the check returns
         assert_eq!(
@@ -1706,7 +1942,8 @@ mod tests {
         // no lease, no second request. The re-arm policy is covered in
         // manager_manual_rearm_inside_window_is_ignored.
         assert!(
-            m.tick(Instant::now(), Duration::ZERO, false).is_none(),
+            m.tick_with_jitter(Instant::now(), Duration::ZERO, false)
+                .is_none(),
             "in-window manual re-arm must be ignored"
         );
         assert_eq!(t.calls.load(Ordering::SeqCst), 1);
@@ -1720,7 +1957,9 @@ mod tests {
         ]);
         let m = UpdateManager::with_version(t.clone(), false, CURRENT);
         m.request_manual();
-        let lease = m.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        let lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
         drop(lease);
         assert_eq!(t.calls.load(Ordering::SeqCst), 1);
@@ -1729,7 +1968,8 @@ mod tests {
         for _ in 0..5 {
             m.request_manual();
             assert!(
-                m.tick(Instant::now(), Duration::ZERO, false).is_none(),
+                m.tick_with_jitter(Instant::now(), Duration::ZERO, false)
+                    .is_none(),
                 "no second check inside the manual window"
             );
         }
@@ -1741,10 +1981,14 @@ mod tests {
         let t = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
         let m = UpdateManager::with_version(t.clone(), true, CURRENT);
         m.request_manual();
-        assert!(m.tick(Instant::now(), Duration::ZERO, true).is_none());
+        assert!(m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, true)
+            .is_none());
         assert_eq!(t.calls.load(Ordering::SeqCst), 0);
         // The pending flag survives the deferral.
-        assert!(m.tick(Instant::now(), Duration::ZERO, false).is_some());
+        assert!(m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .is_some());
     }
 
     #[test]
@@ -1752,18 +1996,143 @@ mod tests {
         let t = FakeTransport::new(vec![resp(200, ok_version("0.4.0"))]);
         let m = UpdateManager::with_version(t, true, CURRENT);
         m.request_manual();
-        let lease = m.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        let lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
         assert_eq!(m.status().tray_label(), "Update available: v0.4.0");
         assert_eq!(m.notes_url().as_deref(), Some(notes_for("0.4.0").as_str()));
     }
 
     #[test]
-    fn manager_initial_states_off_vs_not_checked() {
+    fn manager_initial_states_off_vs_not_checked_and_disable_transitions_to_off() {
         let off = UpdateManager::with_version(FakeTransport::new(vec![]), false, CURRENT);
         assert_eq!(off.status().tray_label(), "Updates: Off");
+        off.set_enabled(true);
+        assert_eq!(off.status(), UpdateStatus::NotChecked);
+        off.set_enabled(false);
+        assert_eq!(off.status(), UpdateStatus::Off);
+
         let on = UpdateManager::with_version(FakeTransport::new(vec![]), true, CURRENT);
         assert_eq!(on.status().tray_label(), "Updates: Not checked");
+        on.set_enabled(false);
+        assert_eq!(on.status(), UpdateStatus::Off);
+    }
+
+    #[test]
+    fn manager_persists_single_jitter_across_repeated_ticks() {
+        let m = UpdateManager::with_version(FakeTransport::new(vec![]), true, CURRENT);
+        let launch = {
+            let mut inner = m.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.cadence.jitter = Duration::from_secs(200);
+            inner.cadence.launch
+        };
+        // Repeated ticks before launch + MIN_DELAY_AFTER_LAUNCH + 200s must
+        // NEVER re-roll jitter and fire early.
+        let before = launch + MIN_DELAY_AFTER_LAUNCH + Duration::from_secs(199);
+        for _ in 0..50 {
+            assert!(m.tick(before, false).is_none());
+        }
+        // Fires once the single persisted jitter elapses.
+        let at = launch + MIN_DELAY_AFTER_LAUNCH + Duration::from_secs(200);
+        assert!(m.tick(at, false).is_some());
+    }
+
+    #[test]
+    fn manager_defers_ticks_while_confirmation_guard_held_and_validates_version() {
+        let t = FakeTransport::new(vec![
+            resp(200, ok_version("0.5.0")),
+            resp(200, ok_version("0.6.0")),
+        ]);
+        let m = UpdateManager::with_version(t, true, CURRENT);
+        m.request_manual();
+        let lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
+        m.run_check(&lease, SystemTime::UNIX_EPOCH);
+        drop(lease);
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+
+        // Hold confirmation dialog guard: even an overdue auto tick or manual
+        // request must defer and leave Available intact.
+        let guard = m
+            .acquire_confirmation_guard()
+            .expect("confirmation guard acquired");
+        assert!(m.acquire_confirmation_guard().is_none());
+        m.request_manual();
+        assert!(m
+            .tick_with_jitter(Instant::now() + CHECK_INTERVAL, Duration::ZERO, false)
+            .is_none());
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Available {
+                latest: "0.5.0".into()
+            }
+        );
+
+        // begin_download rejects mismatched version and accepts exact match.
+        assert!(!m.begin_download("0.4.0".into()));
+        assert!(!m.begin_download("0.6.0".into()));
+        assert!(m.begin_download("0.5.0".into()));
+        drop(guard);
+    }
+
+    #[test]
+    fn check_lease_drop_recovers_from_panic_in_run_check() {
+        struct PanickingTransport;
+        impl UpdateTransport for PanickingTransport {
+            fn get(
+                &self,
+                _url: &str,
+                _timeout: Duration,
+                _max_body: usize,
+            ) -> Result<HttpResponse, TransportError> {
+                panic!("synthetic transport panic");
+            }
+        }
+        let m = Arc::new(UpdateManager::with_version(
+            Arc::new(PanickingTransport),
+            true,
+            CURRENT,
+        ));
+        m.request_manual();
+        let lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .expect("manual check starts");
+        assert_eq!(m.status(), UpdateStatus::Checking);
+
+        let m_clone = m.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let lease = lease;
+            m_clone.run_check(&lease, SystemTime::UNIX_EPOCH);
+        }));
+        assert!(res.is_err());
+
+        // CheckLease::drop must have recovered status out of Checking and
+        // recorded backoff so automatic ticks do not spin every 30s.
+        assert_eq!(
+            m.status(),
+            UpdateStatus::Failed {
+                reason: CheckReason::Unavailable
+            }
+        );
+        {
+            let inner = m.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.cadence.failures, 1);
+            assert!(inner.cadence.last_attempt.is_some());
+        }
+        assert!(m
+            .tick_with_jitter(
+                Instant::now() + Duration::from_secs(60),
+                Duration::ZERO,
+                false
+            )
+            .is_none());
     }
 
     // ---- local cadence persistence ----
@@ -1778,7 +2147,9 @@ mod tests {
         let t1 = FakeTransport::new(vec![resp(200, ok_version(CURRENT))]);
         let m1 = UpdateManager::with_version(t1, true, CURRENT).with_state_path(state_path.clone());
         m1.request_manual();
-        let lease = m1.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        let lease = m1
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
         m1.run_check(&lease, check_time);
         drop(lease);
 
@@ -1798,7 +2169,7 @@ mod tests {
         );
         assert_eq!(m2.last_success().as_deref(), Some("2026-08-14 00:00 UTC"));
         assert!(
-            m2.tick(
+            m2.tick_with_jitter(
                 restart_inst + MIN_DELAY_AFTER_LAUNCH + Duration::from_secs(60),
                 Duration::ZERO,
                 false,
@@ -1807,7 +2178,7 @@ mod tests {
             "persisted 24h cadence must suppress immediate post-restart check"
         );
         assert!(
-            m2.tick(
+            m2.tick_with_jitter(
                 restart_inst + Duration::from_secs(23 * 3600),
                 Duration::ZERO,
                 false,
@@ -1833,7 +2204,9 @@ mod tests {
         })]);
         let m1 = UpdateManager::with_version(t1, true, CURRENT).with_state_path(state_path.clone());
         m1.request_manual();
-        let lease = m1.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        let lease = m1
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
         m1.run_check(&lease, fail_time);
         drop(lease);
 
@@ -1842,14 +2215,14 @@ mod tests {
         let m2 = UpdateManager::with_version(FakeTransport::new(vec![]), true, CURRENT)
             .load_state_at(state_path.clone(), restart_sys, restart_inst);
         assert!(m2
-            .tick(
+            .tick_with_jitter(
                 restart_inst + Duration::from_secs(46 * 3600),
                 Duration::ZERO,
                 false,
             )
             .is_none());
         assert!(m2
-            .tick(
+            .tick_with_jitter(
                 restart_inst + Duration::from_secs(47 * 3600),
                 Duration::ZERO,
                 false,
@@ -1862,7 +2235,7 @@ mod tests {
             .load_state_at(state_path, restart_sys, restart_inst);
         assert!(m3.last_success().is_none());
         assert!(m3
-            .tick(restart_inst + MIN_DELAY_AFTER_LAUNCH, Duration::ZERO, false)
+            .tick_with_jitter(restart_inst + MIN_DELAY_AFTER_LAUNCH, Duration::ZERO, false)
             .is_some());
     }
 
@@ -1970,6 +2343,13 @@ mod tests {
         }
         for bad in [
             "http://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/ClipOCR.app.tar.gz",
+            "https://github.com/other/repo/releases/download/v0.5.0/evil.tar.gz",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/../evil",
+            "https://github.com/cortexuvula/clip-ocr/releases/download/v0.5.0/../../other",
+            "https://github.com/anything",
+            "https://objects.githubusercontent.com",
+            "https://objects.githubusercontent.com/",
             "https://evil.test/asset",
             "https://github.com.evil.test/asset",
             "https://github.com@evil.test/asset",
@@ -1991,7 +2371,9 @@ mod tests {
 
         // Discover v0.5.0 -> Available.
         m.request_manual();
-        let lease = m.tick(Instant::now(), Duration::ZERO, false).unwrap();
+        let lease = m
+            .tick_with_jitter(Instant::now(), Duration::ZERO, false)
+            .unwrap();
         m.run_check(&lease, SystemTime::UNIX_EPOCH);
         drop(lease);
         assert_eq!(
@@ -2029,7 +2411,7 @@ mod tests {
 
         // Periodic/manual ticks defer while installing.
         assert!(m
-            .tick(Instant::now() + CHECK_INTERVAL, Duration::ZERO, false)
+            .tick_with_jitter(Instant::now() + CHECK_INTERVAL, Duration::ZERO, false)
             .is_none());
 
         // Downloading -> Installing.

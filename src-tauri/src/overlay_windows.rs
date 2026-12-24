@@ -40,8 +40,8 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    MDT_EFFECTIVE_DPI,
+    GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -131,6 +131,57 @@ struct MonEntry {
     scale: f64,
 }
 
+/// RAII guard for `SetThreadDpiAwarenessContext`. Restores the previous
+/// thread DPI awareness context on every exit path, including panic/unwind.
+struct DpiContextGuard(DPI_AWARENESS_CONTEXT);
+
+impl DpiContextGuard {
+    fn enter_per_monitor_v2() -> Self {
+        // SAFETY: thread-local context switch, restored in Drop.
+        let old =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self(old)
+    }
+}
+
+impl Drop for DpiContextGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: restore the previously-current context on this thread.
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
+/// Validate monitor dimensions before allocating a Win32 DIB / overlay window.
+fn valid_monitor_dimensions(rect: CaptureRect) -> Option<(i32, i32)> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let w = i32::try_from(rect.width).ok()?;
+    let h = i32::try_from(rect.height).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// RAII guard that clears `GWLP_USERDATA` and destroys every created overlay
+/// HWND before `Shared` is dropped — including on early error returns and
+/// panic/unwind paths.
+struct OverlayCleanupGuard<'a>(&'a RefCell<Shared>);
+
+impl OverlayCleanupGuard<'_> {
+    fn teardown(self) -> Vec<HWND> {
+        destroy_overlays(self.0)
+    }
+}
+
+impl Drop for OverlayCleanupGuard<'_> {
+    fn drop(&mut self) {
+        let _ = destroy_overlays(self.0);
+    }
+}
+
 /// RAII guard for a screen DC acquired via `GetDC(None)`. Ensures `ReleaseDC`
 /// runs on every exit path, including mid-loop `CreateWindowExW` failures.
 struct ScreenDcGuard(HDC);
@@ -171,6 +222,9 @@ struct Scratch {
 impl Scratch {
     /// SAFETY: `mon_dc` must be a valid screen DC; dimensions > 0.
     unsafe fn new(mon_dc: HDC, w: i32, h: i32, scale: f64) -> Option<Self> {
+        if mon_dc.is_invalid() || w <= 0 || h <= 0 {
+            return None;
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -274,6 +328,7 @@ impl Drop for Scratch {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Selected(CaptureRect),
     Cancelled,
@@ -283,7 +338,7 @@ enum Outcome {
 /// Shared state for the whole selection interaction (all overlay windows).
 struct Shared {
     monitors: Vec<MonEntry>,
-    scratch: Vec<Option<Scratch>>, // parallel to hwnds
+    scratch: Vec<Scratch>, // parallel to hwnds
     hwnds: Vec<HWND>,
     /// Drag in progress: (monitor index, logical start relative to monitor).
     drag: Option<(usize, (f64, f64))>,
@@ -313,13 +368,39 @@ fn mouse_lparam(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Process `WM_LBUTTONUP` against `Shared`. Returns `true` when an active drag
+/// finished (caller must call `ReleaseCapture`), or `false` for a stray
+/// button-up when no drag is active (e.g. after `WM_CAPTURECHANGED`).
+fn finish_left_button_up(shared: &mut Shared, hwnd: HWND, lparam: LPARAM) -> bool {
+    if let Some((idx, start)) = shared.drag.take() {
+        let mon = shared.monitors[idx];
+        if shared.hwnds.get(idx).copied() == Some(hwnd) {
+            let (px, py) = mouse_lparam(lparam);
+            shared.cur = (f64::from(px) / mon.scale, f64::from(py) / mon.scale);
+        }
+        shared.done = Some(
+            match constrained_drag(mon.rect, mon.scale, start, shared.cur) {
+                Some(rect) => Outcome::Selected(rect),
+                // Zero-size or fully-outside drag = plain click: cancel.
+                None => Outcome::Cancelled,
+            },
+        );
+        true
+    } else {
+        // Ignore stray WM_LBUTTONUP when no drag is active (for instance after
+        // WM_CAPTURECHANGED cleared `shared.drag`) so the user can retry.
+        false
+    }
+}
+
 /// SAFETY: `RefCell<Shared>` is only touched between `select_region_inner`'s
 /// setup and teardown on the same thread that runs the message pump below, so
 /// the raw pointer is never shared across threads and `GWLP_USERDATA` is
-/// cleared on every HWND before `DestroyWindow` and before `Shared` is
-/// dropped. Every `RefCell` borrow is dropped BEFORE calling any Win32 API
-/// that can synchronously reenter this wndproc (`SetCapture`,
-/// `ReleaseCapture`, `UpdateLayeredWindow`, `DefWindowProcW`, etc.).
+/// cleared on every HWND via `OverlayCleanupGuard` before `DestroyWindow` and
+/// before `Shared` is dropped (including on panic/unwind). Every `RefCell`
+/// borrow is dropped BEFORE calling any Win32 API that can synchronously
+/// reenter this wndproc (`SetCapture`, `ReleaseCapture`,
+/// `UpdateLayeredWindow`, `DefWindowProcW`, etc.).
 unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -406,24 +487,7 @@ unsafe extern "system" fn overlay_wndproc(
                 let Ok(mut shared) = shared_cell.try_borrow_mut() else {
                     return LRESULT(0);
                 };
-                if let Some((idx, start)) = shared.drag.take() {
-                    let mon = shared.monitors[idx];
-                    if shared.hwnds.get(idx).copied() == Some(hwnd) {
-                        let (px, py) = mouse_lparam(lparam);
-                        shared.cur = (f64::from(px) / mon.scale, f64::from(py) / mon.scale);
-                    }
-                    shared.done = Some(
-                        match constrained_drag(mon.rect, mon.scale, start, shared.cur) {
-                            Some(rect) => Outcome::Selected(rect),
-                            // Zero-size or fully-outside drag = plain click: cancel.
-                            None => Outcome::Cancelled,
-                        },
-                    );
-                    true
-                } else {
-                    shared.done = Some(Outcome::Cancelled);
-                    false
-                }
+                finish_left_button_up(&mut shared, hwnd, lparam)
             };
             if had_drag {
                 // SAFETY: paired with SetCapture on button-down; borrow
@@ -497,7 +561,7 @@ fn redraw(shared_cell: &RefCell<Shared>, idx: usize) {
             // No drag (initial dim frame) or drag on another monitor.
             _ => None,
         };
-        let Some(Some(scratch)) = shared.scratch.get_mut(idx) else {
+        let Some(scratch) = shared.scratch.get_mut(idx) else {
             return;
         };
         let Some(dirty_rect) = draw_layer(scratch, mon.scale, sel) else {
@@ -875,15 +939,9 @@ impl Win32RegionSelector {
     ) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
         // Force physical-pixel coordinates on this thread for the whole
         // interaction, regardless of the host process's DPI awareness.
-        // SAFETY: thread-local context switch, restored right after.
-        let old =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let result = self.select_region_inner();
-        if !old.is_invalid() {
-            // SAFETY: restore the previously-current context.
-            unsafe { SetThreadDpiAwarenessContext(old) };
-        }
-        result
+        // RAII guard restores the previous context on every exit / unwind.
+        let _dpi_guard = DpiContextGuard::enter_per_monitor_v2();
+        self.select_region_inner()
     }
 
     fn select_region_inner(&self) -> Result<Option<(CaptureRect, SelectedMonitorRegion)>, Failure> {
@@ -921,13 +979,27 @@ impl Win32RegionSelector {
             done: None,
         });
         let shared_ptr = &shared as *const RefCell<Shared> as isize;
+        // Declared AFTER `shared` so Rust's reverse drop order guarantees
+        // GWLP_USERDATA is cleared and every overlay HWND is destroyed BEFORE
+        // `shared` drops on any normal return, error return, or panic unwind.
+        let overlay_guard = OverlayCleanupGuard(&shared);
 
         // One topmost layered tool window per monitor + its render scratch.
-        // RAII guard ensures ReleaseDC runs even if CreateWindowExW fails.
+        // RAII guard ensures ReleaseDC runs even if setup fails mid-loop.
         let mut excluded_from_capture = true;
         let screen_dc = ScreenDcGuard::acquire();
+        if screen_dc.0.is_invalid() {
+            return Err(Failure::Capture);
+        }
         for idx in 0..monitor_count {
             let mon = shared.borrow().monitors[idx];
+            let (mon_w, mon_h) = valid_monitor_dimensions(mon.rect).ok_or(Failure::Capture)?;
+            // Allocate render scratch BEFORE creating the window; fail fast
+            // with Failure::Capture instead of entering an invisible 120 s
+            // modal pump if GDI allocation fails.
+            // SAFETY: screen DC validated above; monitor dimensions > 0.
+            let scratch = unsafe { Scratch::new(screen_dc.0, mon_w, mon_h, mon.scale) }
+                .ok_or(Failure::Capture)?;
             // SAFETY: class registered above; ex-style/tool/topmost keeps
             // the overlay off the taskbar and above normal windows.
             let hwnd = unsafe {
@@ -938,28 +1010,26 @@ impl Win32RegionSelector {
                     WS_POPUP,
                     mon.rect.x,
                     mon.rect.y,
-                    mon.rect.width as i32,
-                    mon.rect.height as i32,
+                    mon_w,
+                    mon_h,
                     None,
                     None,
                     Some(HINSTANCE(hinstance.0)),
                     None,
                 )
-            };
-            let hwnd = match hwnd {
-                Ok(hwnd) => hwnd,
-                // H1: monitor N failed but monitors 0..N already created,
-                // shown, and carrying USERDATA into our stack Shared —
-                // tear them ALL down before returning, or a dimmed
-                // click-blocking topmost overlay leaks onto the screen
-                // with a dangling USERDATA pointer.
-                Err(_) => {
-                    let _ = destroy_overlays(&shared);
-                    return Err(Failure::Capture);
-                }
-            };
-            // SAFETY: our window, this thread. Exclude from WGC capture
-            // (Windows 10 2004+) so capture.rs can skip the 250 ms hide grace.
+            }
+            .map_err(|_| Failure::Capture)?;
+            // Register immediately upon creation — BEFORE SetWindowLongPtrW —
+            // so OverlayCleanupGuard clears GWLP_USERDATA and destroys every
+            // created HWND on any subsequent error or panic/unwind.
+            {
+                let mut s = shared.borrow_mut();
+                s.hwnds.push(hwnd);
+                s.scratch.push(scratch);
+            }
+            // SAFETY: our window, this thread; borrow dropped above. Exclude
+            // from WGC capture (Windows 10 2004+) so capture.rs can skip the
+            // 250 ms hide grace.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr);
                 if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
@@ -979,19 +1049,6 @@ impl Win32RegionSelector {
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
                 );
             }
-            let scratch =
-                // SAFETY: screen DC valid; monitor dimensions > 0.
-                unsafe {
-                    Scratch::new(
-                        screen_dc.0,
-                        mon.rect.width as i32,
-                        mon.rect.height as i32,
-                        mon.scale,
-                    )
-                };
-            let mut s = shared.borrow_mut();
-            s.hwnds.push(hwnd);
-            s.scratch.push(scratch);
         }
         drop(screen_dc);
 
@@ -1047,7 +1104,7 @@ impl Win32RegionSelector {
 
         // Clear USERDATA on every overlay, destroy it, and pump until the
         // destroys settle, so no overlay pixel can land in the capture.
-        let hwnds = destroy_overlays(&shared);
+        let hwnds = overlay_guard.teardown();
         pump_until_settled(&hwnds, &mut msg);
 
         match outcome {
@@ -1073,21 +1130,54 @@ impl Win32RegionSelector {
     }
 }
 
-/// Clear USERDATA on every overlay window and destroy it (H1 helper, shared
-/// by the normal teardown and the mid-creation failure path). Must run
-/// BEFORE `Shared` goes out of scope: USERDATA is cleared BEFORE
-/// `DestroyWindow` so synchronous `WM_DESTROY` / `WM_NCDESTROY` callbacks
+/// Clear USERDATA on every overlay window, release any active capture, and
+/// destroy every HWND (shared by normal teardown and `OverlayCleanupGuard` on
+/// error/unwind). Must run BEFORE `Shared` goes out of scope: USERDATA is
+/// cleared on EVERY window BEFORE `ReleaseCapture` / `DestroyWindow` so
+/// synchronous `WM_CAPTURECHANGED` / `WM_DESTROY` / `WM_NCDESTROY` callbacks
 /// never touch `Shared`.
-fn destroy_overlays(shared_cell: &RefCell<Shared>) -> Vec<HWND> {
-    let hwnds: Vec<HWND> = std::mem::take(&mut shared_cell.borrow_mut().hwnds);
+fn destroy_overlays_with(
+    shared_cell: &RefCell<Shared>,
+    mut clear_userdata: impl FnMut(HWND),
+    mut release_capture: impl FnMut(),
+    mut destroy_window: impl FnMut(HWND),
+) -> Vec<HWND> {
+    let (hwnds, had_drag) = {
+        let mut s = shared_cell.borrow_mut();
+        (std::mem::take(&mut s.hwnds), s.drag.take().is_some())
+    };
     for &hwnd in &hwnds {
-        // SAFETY: our window on this thread; no RefCell borrow is held.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(hwnd);
-        }
+        clear_userdata(hwnd);
+    }
+    if had_drag {
+        release_capture();
+    }
+    for &hwnd in &hwnds {
+        destroy_window(hwnd);
     }
     hwnds
+}
+
+fn destroy_overlays(shared_cell: &RefCell<Shared>) -> Vec<HWND> {
+    destroy_overlays_with(
+        shared_cell,
+        |hwnd| {
+            // SAFETY: our window on this thread; no RefCell borrow is held.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        },
+        || {
+            // SAFETY: paired with SetCapture; USERDATA already cleared.
+            let _ = unsafe { ReleaseCapture() };
+        },
+        |hwnd| {
+            // SAFETY: our window on this thread; USERDATA already cleared.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        },
+    )
 }
 
 /// Drain the message queue until the overlay destroys have settled: exit
@@ -1197,5 +1287,173 @@ mod tests {
         assert_eq!(union_opt(None, Some(b)), Some(b));
         assert_eq!(union_opt(Some(a), None), Some(a));
         assert_eq!(union_opt(None, None), None);
+    }
+
+    #[test]
+    fn valid_monitor_dimensions_rejects_zero_and_overflow() {
+        assert_eq!(
+            valid_monitor_dimensions(CaptureRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            valid_monitor_dimensions(CaptureRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1080,
+            }),
+            None
+        );
+        assert_eq!(
+            valid_monitor_dimensions(CaptureRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            valid_monitor_dimensions(CaptureRect {
+                x: 0,
+                y: 0,
+                width: u32::MAX,
+                height: 100,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn stray_lbuttonup_without_active_drag_is_ignored() {
+        let hwnd = HWND(std::ptr::without_provenance_mut(0x1234));
+        let mon = MonEntry {
+            hmon: HMONITOR(std::ptr::without_provenance_mut(0x5678)),
+            rect: CaptureRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            scale: 1.0,
+        };
+        let mut shared = Shared {
+            monitors: vec![mon],
+            scratch: Vec::new(),
+            hwnds: vec![hwnd],
+            drag: None,
+            cur: (0.0, 0.0),
+            dirty_monitor: None,
+            done: None,
+        };
+        // No active drag (e.g. after WM_CAPTURECHANGED): WM_LBUTTONUP must NOT cancel.
+        let lp = LPARAM(((50i32 as u16 as usize) | ((60i32 as u16 as usize) << 16)) as isize);
+        assert!(!finish_left_button_up(&mut shared, hwnd, lp));
+        assert_eq!(shared.done, None);
+
+        // Active zero-size click cancels cleanly and requests ReleaseCapture.
+        shared.drag = Some((0, (50.0, 60.0)));
+        assert!(finish_left_button_up(&mut shared, hwnd, lp));
+        assert_eq!(shared.done, Some(Outcome::Cancelled));
+
+        // Active drag selects the constrained rectangle.
+        shared.done = None;
+        shared.drag = Some((0, (10.0, 20.0)));
+        let lp2 = LPARAM(((110i32 as u16 as usize) | ((120i32 as u16 as usize) << 16)) as isize);
+        assert!(finish_left_button_up(&mut shared, hwnd, lp2));
+        assert_eq!(
+            shared.done,
+            Some(Outcome::Selected(CaptureRect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 100,
+            }))
+        );
+    }
+
+    #[test]
+    fn destroy_overlays_clears_userdata_before_release_and_destroy_and_is_idempotent() {
+        let h1 = HWND(std::ptr::without_provenance_mut(0x1001));
+        let h2 = HWND(std::ptr::without_provenance_mut(0x1002));
+        let shared = RefCell::new(Shared {
+            monitors: Vec::new(),
+            scratch: Vec::new(),
+            hwnds: vec![h1, h2],
+            drag: Some((0, (1.0, 2.0))),
+            cur: (1.0, 2.0),
+            dirty_monitor: None,
+            done: None,
+        });
+        let mut events = Vec::new();
+        let hwnds = destroy_overlays_with(
+            &shared,
+            |h| events.push(("clear", h.0 as usize)),
+            || events.push(("release", 0)),
+            |h| events.push(("destroy", h.0 as usize)),
+        );
+        assert_eq!(hwnds, vec![h1, h2]);
+        assert_eq!(
+            events,
+            vec![
+                ("clear", 0x1001),
+                ("clear", 0x1002),
+                ("release", 0),
+                ("destroy", 0x1001),
+                ("destroy", 0x1002),
+            ]
+        );
+        assert!(shared.borrow().hwnds.is_empty());
+        assert!(shared.borrow().drag.is_none());
+
+        // Second teardown (e.g. Drop after explicit teardown) is a no-op.
+        events.clear();
+        let second = destroy_overlays_with(
+            &shared,
+            |h| events.push(("clear", h.0 as usize)),
+            || events.push(("release", 0)),
+            |h| events.push(("destroy", h.0 as usize)),
+        );
+        assert!(second.is_empty());
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn overlay_cleanup_guard_runs_on_unwind() {
+        let shared = RefCell::new(Shared {
+            monitors: Vec::new(),
+            scratch: Vec::new(),
+            hwnds: Vec::new(),
+            drag: Some((0, (1.0, 2.0))),
+            cur: (1.0, 2.0),
+            dirty_monitor: None,
+            done: None,
+        });
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = OverlayCleanupGuard(&shared);
+            panic!("synthetic overlay unwind");
+        }));
+        assert!(res.is_err());
+        assert!(shared.borrow().drag.is_none());
+    }
+
+    #[test]
+    fn dpi_context_guard_restores_previous_context_on_unwind() {
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+        };
+        let before = unsafe { GetThreadDpiAwarenessContext() };
+        let res = std::panic::catch_unwind(|| {
+            let _guard = DpiContextGuard::enter_per_monitor_v2();
+            panic!("synthetic unwind");
+        });
+        assert!(res.is_err());
+        let after = unsafe { GetThreadDpiAwarenessContext() };
+        assert!(unsafe { AreDpiAwarenessContextsEqual(before, after) }.as_bool());
     }
 }

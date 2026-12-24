@@ -10,13 +10,19 @@
     "windows": [],
     "withGlobalTauri": true,
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'self'; object-src 'none'",
       "capabilities": [
         {
           "identifier": "ui-events",
           "description": "Allow Settings and Progress windows to listen for backend status push events.",
           "windows": ["settings", "progress"],
           "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+        },
+        {
+          "identifier": "settings-window",
+          "description": "Allow Settings window to close itself via keyboard shortcut (Esc).",
+          "windows": ["settings"],
+          "permissions": ["core:window:allow-close"]
         }
       ]
     }
