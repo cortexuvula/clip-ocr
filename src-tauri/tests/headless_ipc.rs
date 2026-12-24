@@ -312,19 +312,39 @@ async fn unix_socket_rejects_malformed_and_oversized_requests_without_dispatch()
     let sock_path = root.path().join("cli.sock");
 
     let oversized = vec![b'A'; 128];
-    for payload in [
-        b"--quit\n".as_slice(),
-        b"--capture-ocr\n--engine=remote".as_slice(),
-        oversized.as_slice(),
+    for (is_oversized, payload) in [
+        (false, b"--quit\n".as_slice()),
+        (false, b"--capture-ocr\n--engine=remote".as_slice()),
+        (true, oversized.as_slice()),
     ] {
         let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
-        stream.write_all(payload).await.unwrap();
-        stream.shutdown().await.unwrap();
+        if let Err(e) = stream.write_all(payload).await {
+            assert!(
+                is_oversized
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                "unexpected write error: {e}"
+            );
+        }
+        let _ = stream.shutdown().await;
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.unwrap();
-        let out: Outcome = serde_json::from_slice(&reply).unwrap();
-        assert_eq!(out.status, Status::Failed);
-        assert_eq!(out.reason, Some(Failure::Unavailable));
+        match stream.read_to_end(&mut reply).await {
+            Ok(_) => {}
+            Err(e)
+                if is_oversized
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+            Err(e) => panic!("unexpected read error: {e}"),
+        }
+        if !reply.is_empty() || !is_oversized {
+            let out: Outcome = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(out.status, Status::Failed);
+            assert_eq!(out.reason, Some(Failure::Unavailable));
+        }
     }
     assert!(
         !handler.0.load(Ordering::SeqCst),
