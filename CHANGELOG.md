@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
 ### Added
 - **Clipboard image & local file OCR**: Recognize text directly from an image on the clipboard or from local PNG, JPEG, WebP, and TIFF image files without capturing the screen.
 - **OCR formatting & recognition modes**:
