@@ -361,7 +361,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: Windows
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             label: Linux
 
@@ -379,10 +379,10 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
-      # Build Linux release bundles on Ubuntu 22.04 (glibc 2.35) so the shipped
-      # AppImage runs on Ubuntu 22.04 LTS, Debian 12, Mint 21, and RHEL/Rocky 9.
+      # Build Linux release bundles on Ubuntu 24.04 (ships libtesseract-dev 5.x
+      # required by tesseract-plumbing's TessBaseAPIInit5).
       - name: Install Linux dependencies
-        if: matrix.os == 'ubuntu-22.04'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -396,20 +396,21 @@ jobs:
             libleptonica-dev \
             tesseract-ocr \
             tesseract-ocr-eng \
+            dbus-x11 \
             xvfb
 
       - name: Install pinned Tauri CLI
         run: |
-          npm install -g "@tauri-apps/cli@${TAURI_CLI_VERSION}"
+          npm install -g "@tauri-apps/cli@${{ env.TAURI_CLI_VERSION }}"
           tauri --version
 
       - name: Rust clippy
-        if: matrix.os != 'ubuntu-22.04'
+        if: matrix.os != 'ubuntu-24.04'
         run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 
       - name: Rust tests
-        if: matrix.os != 'ubuntu-22.04'
+        if: matrix.os != 'ubuntu-24.04'
         run: cargo test --locked
         working-directory: src-tauri
 
@@ -610,9 +611,9 @@ jobs:
             (Join-Path $env:RUNNER_TEMP "sign-windows.cmd"), `
             (Join-Path $env:RUNNER_TEMP "tauri.release.win.conf.json")
 
-      # Linux x64 (built on Ubuntu 22.04 for glibc 2.35 compatibility)
+      # Linux x64 (built on Ubuntu 24.04 for Tesseract 5 ABI)
       - name: Build and upload (Linux)
-        if: matrix.os == 'ubuntu-22.04'
+        if: matrix.os == 'ubuntu-24.04'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -625,9 +626,9 @@ jobs:
           args: --target x86_64-unknown-linux-gnu --config src-tauri/tauri.release.conf.json
 
       - name: Smoke test release binary (Linux)
-        if: matrix.os == 'ubuntu-22.04'
+        if: matrix.os == 'ubuntu-24.04'
         shell: bash
-        run: xvfb-run -a python3 scripts/smoke_resident.py target/x86_64-unknown-linux-gnu/release/clipocr
+        run: dbus-run-session -- xvfb-run -a env WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 python3 scripts/smoke_resident.py --timeout 30 target/x86_64-unknown-linux-gnu/release/clipocr
 
   publish-release:
     name: Publish Release

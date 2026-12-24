@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Persistent **Skip this version** option in Settings/tray.
   - Automated release notes extracted from `CHANGELOG.md` (with GitHub release-notes fallback) populating both GitHub Releases and `latest.json` / `beta.json`.
   - SLSA build provenance attestations (`actions/attest-build-provenance`) for all release assets and `SHA256SUMS.txt`.
-  - Linux `.deb` and `.rpm` runtime dependency declarations (`tesseract-ocr` / `tesseract-ocr-eng` and recommended Wayland/X11 capture helpers) and Ubuntu 22.04 (glibc 2.35) Linux release builds for wider distro compatibility.
+  - Linux `.deb` and `.rpm` runtime dependency declarations (`tesseract-ocr` / `tesseract-ocr-eng` and recommended Wayland/X11 capture helpers).
   - Package manager manifest templates under `packaging/` for Homebrew Cask, Winget, Scoop, and Arch AUR (`clipocr-bin`).
   - Troubleshooting guide (`docs/troubleshooting.md`), `SECURITY.md`, and `CONTRIBUTING.md`.
 

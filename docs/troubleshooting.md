@@ -80,7 +80,7 @@ Include these environment variables in your `~/.config/autostart/clipocr.desktop
 - On compositors without `ext-data-control`, install `wl-clipboard` (`wl-copy`) so ClipOCR's Wayland clipboard fallback can write the selection cleanly.
 
 ### AppImage fails to launch with `GLIBC_2.xx not found` or FUSE error
-- Release AppImages (v0.9+) are built on Ubuntu 22.04 (**glibc 2.35**), supporting Ubuntu 22.04+, Debian 12+, Linux Mint 21+, Fedora, and Arch.
+- Release AppImages are built on Ubuntu 24.04 (Tesseract 5 ABI, glibc 2.39); on older distros (Ubuntu 22.04, Debian 12), build from source with Tesseract 5 or install via native packages.
 - If `libfuse2` is missing on Ubuntu 22.04+, install `libfuse2` (or `libfuse2t64` on Ubuntu 24.04+) or run with `--appimage-extract-and-run`.
 
 ---

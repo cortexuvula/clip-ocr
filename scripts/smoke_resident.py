@@ -13,6 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -263,23 +264,35 @@ def smoke_unix(exe: Path, root: Path, timeout: float) -> None:
     finally:
         probe.close()
 
+    stderr_log = tempfile.TemporaryFile(mode="w+b")
+
+    def read_stderr_tail() -> str:
+        try:
+            stderr_log.flush()
+            stderr_log.seek(0)
+            data = stderr_log.read(8192).decode("utf-8", errors="replace").strip()
+            return f" (stderr: {data!r})" if data else ""
+        except OSError:
+            return ""
+
     process = subprocess.Popen(
         [str(exe)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr_log,
     )
     try:
         deadline = time.monotonic() + timeout
         while True:
-            assert process.poll() is None, "Packaged app exited before ready"
+            rc = process.poll()
+            assert rc is None, f"Packaged app exited before ready (rc={rc}){read_stderr_tail()}"
             connection = socket.socket(socket.AF_UNIX)
             try:
                 connection.connect(str(address))
                 break
             except OSError:
                 connection.close()
-                assert time.monotonic() < deadline, "Resident readiness timeout"
+                assert time.monotonic() < deadline, f"Resident readiness timeout{read_stderr_tail()}"
                 time.sleep(0.05)
 
         with connection:
@@ -328,6 +341,7 @@ def smoke_unix(exe: Path, root: Path, timeout: float) -> None:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
+        stderr_log.close()
 
 
 def smoke_windows(exe: Path, root: Path, timeout: float) -> None:

@@ -59,6 +59,7 @@ jobs:
             libleptonica-dev \
             tesseract-ocr \
             tesseract-ocr-eng \
+            dbus-x11 \
             xvfb
 
       - name: Frontend, release verifier & smoke script checks
@@ -101,7 +102,7 @@ jobs:
 
       - name: Install pinned Tauri CLI
         run: |
-          npm install -g "@tauri-apps/cli@${TAURI_CLI_VERSION}"
+          npm install -g "@tauri-apps/cli@${{ env.TAURI_CLI_VERSION }}"
           tauri --version
 
       # Debug CI never needs signing/notarization — that is release-only.
@@ -117,7 +118,7 @@ jobs:
 
       - name: Smoke test built resident (Linux)
         if: matrix.os == 'ubuntu-24.04'
-        run: xvfb-run -a python3 scripts/smoke_resident.py --debug-build target/debug/clipocr
+        run: dbus-run-session -- xvfb-run -a env WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 python3 scripts/smoke_resident.py --debug-build --timeout 30 target/debug/clipocr
 
       - name: Smoke test built resident (macOS)
         if: matrix.os == 'macos-latest'
