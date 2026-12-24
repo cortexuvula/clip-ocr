@@ -57,14 +57,39 @@ pub fn resolve_hotkey(s: &str) -> &str {
 
 /// Platform label for display in Settings/tray: the stored token is
 /// `CmdOrCtrl+Alt+X` (the cross-platform registration form); users should see
-/// `Cmd+Alt+X` on macOS and `Ctrl+Alt+X` elsewhere.
+/// `Cmd+Alt+X` on macOS and `Ctrl+Alt+X` elsewhere. Case-insensitive for
+/// `CmdOrCtrl`/`CommandOrControl`, `Control`/`Ctrl`, and `Super`/`Cmd`/`Command`.
 pub fn display_hotkey(s: &str) -> String {
     let resolved = resolve_hotkey(s);
-    if cfg!(target_os = "macos") {
-        resolved.replace("CmdOrCtrl", "Cmd")
-    } else {
-        resolved.replace("CmdOrCtrl", "Ctrl")
-    }
+    resolved
+        .split('+')
+        .map(|raw| {
+            let part = raw.trim();
+            match part.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "commandorctrl" | "cmdorcontrol" => {
+                    if cfg!(target_os = "macos") {
+                        "Cmd"
+                    } else {
+                        "Ctrl"
+                    }
+                }
+                "control" | "ctrl" => "Ctrl",
+                "super" | "command" | "cmd" | "meta" => {
+                    if cfg!(target_os = "macos") {
+                        "Cmd"
+                    } else if cfg!(target_os = "windows") {
+                        "Win"
+                    } else {
+                        "Super"
+                    }
+                }
+                "alt" | "option" => "Alt",
+                "shift" => "Shift",
+                _ => part,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 pub fn validate_hotkey(s: &str) -> Result<(), String> {
     use std::str::FromStr;
@@ -180,13 +205,14 @@ impl Config {
         }
         match options.open(path) {
             Ok(file) => {
-                let mut text = String::new();
+                let mut bytes = Vec::new();
                 file.take(16_385)
-                    .read_to_string(&mut text)
+                    .read_to_end(&mut bytes)
                     .map_err(|_| "Cannot read config.toml")?;
-                if text.len() > 16_384 {
+                if bytes.len() > 16_384 {
                     return Err("Config is too large".into());
                 }
+                let text = String::from_utf8(bytes).map_err(|_| "Cannot read config.toml")?;
                 toml::from_str(&text)
                     .map_err(|_| "Invalid config.toml (offline engine allowlist enforced)".into())
             }
@@ -250,6 +276,51 @@ mod tests {
             assert_eq!(shown, "Ctrl+Alt+X");
         }
         assert_eq!(display_hotkey(""), display_hotkey(DEFAULT_HOTKEY));
+        // Case-insensitive CmdOrCtrl / CommandOrControl and explicit Control / Super.
+        let expected_primary = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        assert_eq!(
+            display_hotkey("cmdorctrl+alt+X"),
+            format!("{expected_primary}+Alt+X")
+        );
+        assert_eq!(
+            display_hotkey("CommandOrControl+Shift+O"),
+            format!("{expected_primary}+Shift+O")
+        );
+        assert_eq!(
+            display_hotkey("CommandOrCtrl+Option+X"),
+            format!("{expected_primary}+Alt+X")
+        );
+        assert_eq!(
+            display_hotkey("CmdOrControl+option+X"),
+            format!("{expected_primary}+Alt+X")
+        );
+        assert_eq!(display_hotkey("Control+Alt+X"), "Ctrl+Alt+X");
+        let expected_super = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else if cfg!(target_os = "windows") {
+            "Win"
+        } else {
+            "Super"
+        };
+        assert_eq!(
+            display_hotkey("Super+Shift+X"),
+            format!("{expected_super}+Shift+X")
+        );
+    }
+
+    #[test]
+    fn config_load_reports_too_large_even_with_multibyte_utf8_at_boundary() {
+        let t = tempfile::tempdir().unwrap();
+        // Place a 3-byte UTF-8 character ('€' = 0xE2 0x82 0xAC) straddling byte 16_385.
+        let mut raw = vec![b'#'; 16_383];
+        raw.extend_from_slice("€".as_bytes());
+        assert_eq!(raw.len(), 16_386);
+        std::fs::write(t.path().join("config.toml"), &raw).unwrap();
+        assert_eq!(Config::load(t.path()), Err("Config is too large".into()));
     }
     #[test]
     fn update_opt_in_defaults_off_and_fails_closed() {

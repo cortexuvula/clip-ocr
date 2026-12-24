@@ -54,25 +54,32 @@ fn validate_metadata(is_dir: bool, symlink: bool, uid: u32, mode: u32) -> Result
     Ok(())
 }
 #[cfg(target_os = "windows")]
-fn apply_owner_only_dacl(path: &Path) -> Result<(), Failure> {
+mod win_security {
+    use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         core::{PCWSTR, PWSTR},
         Win32::{
             Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, GENERIC_ALL, HANDLE, HLOCAL},
             Security::{
+                AclSizeInformation,
                 Authorization::{
-                    SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-                    MULTIPLE_TRUSTEE_OPERATION, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-                    TRUSTEE_IS_USER, TRUSTEE_W,
+                    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+                    EXPLICIT_ACCESS_W, MULTIPLE_TRUSTEE_OPERATION, SET_ACCESS, SE_FILE_OBJECT,
+                    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
                 },
-                GetTokenInformation, TokenUser, ACL, CONTAINER_INHERIT_ACE,
-                DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
-                TOKEN_QUERY, TOKEN_USER,
+                EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+                GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+                ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+                OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT,
+                SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
             },
             System::Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -84,83 +91,172 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), Failure> {
             }
         }
     }
-    struct LocalAclGuard(*mut ACL);
-    impl Drop for LocalAclGuard {
+
+    struct LocalFreeGuard(*mut std::ffi::c_void);
+    impl Drop for LocalFreeGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
-                    let _ = LocalFree(Some(HLOCAL(self.0.cast())));
+                    let _ = LocalFree(Some(HLOCAL(self.0)));
                 }
             }
         }
     }
 
-    let mut token = HANDLE::default();
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+    struct CurrentUserSid {
+        // Backing storage keeps the PSID pointer valid for its lifetime.
+        _buf: Vec<u64>,
+        sid: PSID,
+    }
+
+    fn current_user_sid() -> Result<CurrentUserSid, Failure> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(|_| Failure::UnsafeStorage)?;
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return Err(Failure::UnsafeStorage);
+        }
+        // u64 backing guarantees 8-byte alignment for TOKEN_USER.
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 8) as u32,
+                &mut needed,
+            )
+        }
         .map_err(|_| Failure::UnsafeStorage)?;
-    let _token_guard = HandleGuard(token);
-
-    let mut needed: u32 = 0;
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    if needed == 0 {
-        return Err(Failure::UnsafeStorage);
-    }
-    // u64 backing guarantees 8-byte alignment for TOKEN_USER.
-    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            (buf.len() * 8) as u32,
-            &mut needed,
-        )
-    }
-    .map_err(|_| Failure::UnsafeStorage)?;
-    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    if sid.0.is_null() {
-        return Err(Failure::UnsafeStorage);
+        let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        if sid.0.is_null() {
+            return Err(Failure::UnsafeStorage);
+        }
+        Ok(CurrentUserSid { _buf: buf, sid })
     }
 
-    let ea = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: GENERIC_ALL.0,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: MULTIPLE_TRUSTEE_OPERATION::default(),
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: PWSTR(sid.0.cast()),
-        },
-    };
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let acl_status = unsafe { SetEntriesInAclW(Some(&[ea]), None, &mut dacl) };
-    let _acl_guard = LocalAclGuard(dacl);
-    if acl_status != ERROR_SUCCESS || dacl.is_null() {
-        return Err(Failure::UnsafeStorage);
+    fn to_wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let set_status = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(wide.as_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(dacl.cast_const()),
-            None,
-        )
-    };
-    if set_status != ERROR_SUCCESS {
-        return Err(Failure::UnsafeStorage);
+    pub fn apply_owner_only_dacl(path: &Path) -> Result<(), Failure> {
+        let user = current_user_sid()?;
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: GENERIC_ALL.0,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: MULTIPLE_TRUSTEE_OPERATION::default(),
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: PWSTR(user.sid.0.cast()),
+            },
+        };
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let acl_status = unsafe { SetEntriesInAclW(Some(&[ea]), None, &mut dacl) };
+        let _acl_guard = LocalFreeGuard(dacl.cast());
+        if acl_status != ERROR_SUCCESS || dacl.is_null() {
+            return Err(Failure::UnsafeStorage);
+        }
+
+        let wide = to_wide(path);
+        let set_status = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(user.sid),
+                None,
+                Some(dacl.cast_const()),
+                None,
+            )
+        };
+        if set_status != ERROR_SUCCESS {
+            return Err(Failure::UnsafeStorage);
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Revalidate that `path` is owned by the current user SID and has a
+    /// non-null protected DACL whose ACEs exclusively grant access to the
+    /// current user SID (never inherited or foreign-user/Everyone ACEs).
+    pub fn verify_owner_only_dacl(path: &Path) -> Result<(), Failure> {
+        let user = current_user_sid()?;
+        let wide = to_wide(path);
+        let mut owner_sid = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                Some(&mut dacl),
+                None,
+                &mut psd,
+            )
+        };
+        let _sd_guard = LocalFreeGuard(psd.0);
+        if status != ERROR_SUCCESS || owner_sid.0.is_null() || dacl.is_null() {
+            return Err(Failure::UnsafeStorage);
+        }
+        // Owner must match the current user SID.
+        unsafe { EqualSid(owner_sid, user.sid) }.map_err(|_| Failure::UnsafeStorage)?;
+
+        // DACL must be explicitly present and protected against inheritance.
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        unsafe { GetSecurityDescriptorControl(psd, &mut control, &mut revision) }
+            .map_err(|_| Failure::UnsafeStorage)?;
+        let required = SE_DACL_PRESENT.0 | SE_DACL_PROTECTED.0;
+        if (control & required) != required {
+            return Err(Failure::UnsafeStorage);
+        }
+
+        let mut acl_info = ACL_SIZE_INFORMATION::default();
+        unsafe {
+            GetAclInformation(
+                dacl.cast_const(),
+                (&mut acl_info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        }
+        .map_err(|_| Failure::UnsafeStorage)?;
+        if acl_info.AceCount == 0 {
+            return Err(Failure::UnsafeStorage);
+        }
+        for idx in 0..acl_info.AceCount {
+            let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            unsafe { GetAce(dacl.cast_const(), idx, &mut ace_ptr) }
+                .map_err(|_| Failure::UnsafeStorage)?;
+            if ace_ptr.is_null() {
+                return Err(Failure::UnsafeStorage);
+            }
+            let header = unsafe { *(ace_ptr as *const ACE_HEADER) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+                || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            {
+                return Err(Failure::UnsafeStorage);
+            }
+            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+            unsafe { EqualSid(ace_sid, user.sid) }.map_err(|_| Failure::UnsafeStorage)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(unix))]
@@ -175,13 +271,44 @@ pub fn assure_private_dir(path: &Path) -> Result<(), Failure> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(_) => return Err(Failure::UnsafeStorage),
     };
-    let m = fs::symlink_metadata(path).map_err(|_| Failure::UnsafeStorage)?;
-    if !m.is_dir() || m.file_type().is_symlink() {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            if created {
+                let _ = fs::remove_dir(path);
+            }
+            return Err(Failure::UnsafeStorage);
+        }
+    };
+    let is_reparse_point = {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    };
+    if !m.is_dir() || m.file_type().is_symlink() || is_reparse_point {
+        if created {
+            let _ = fs::remove_dir(path);
+        }
         return Err(Failure::UnsafeStorage);
     }
     #[cfg(target_os = "windows")]
-    if created {
-        apply_owner_only_dacl(path)?;
+    {
+        if created {
+            if let Err(e) = win_security::apply_owner_only_dacl(path) {
+                // Remove freshly created directory if ACL hardening fails so a
+                // subsequent call never treats the partial directory as valid.
+                let _ = fs::remove_dir(path);
+                return Err(e);
+            }
+        }
+        win_security::verify_owner_only_dacl(path)?;
     }
     #[cfg(not(target_os = "windows"))]
     let _ = created;
@@ -323,5 +450,25 @@ mod portable_tests {
             let mode = fs::symlink_metadata(&leaf).unwrap().mode() & 0o7777;
             assert!(mode == 0o700 || mode == 0o2700, "unexpected mode {mode:#o}");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_assure_private_dir_verifies_existing_dacl_and_rejects_inherited() {
+        let t = tempfile::tempdir().unwrap();
+        // Fresh directory gets owner-only protected DACL and passes revalidation.
+        let private = t.path().join("private");
+        assure_private_dir(&private).unwrap();
+        assure_private_dir(&private).unwrap();
+
+        // Pre-existing directory with default inherited ACLs must be rejected.
+        let inherited = t.path().join("preexisting-inherited");
+        fs::create_dir(&inherited).unwrap();
+        assert_eq!(assure_private_dir(&inherited), Err(Failure::UnsafeStorage));
+
+        // Regular file at target path is rejected.
+        let file = t.path().join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(assure_private_dir(&file), Err(Failure::UnsafeStorage));
     }
 }

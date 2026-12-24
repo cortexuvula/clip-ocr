@@ -24,7 +24,14 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 const STATUS_PILL_DURATION: Duration = Duration::from_millis(1800);
 const PROGRESS_DROP_GRACE: Duration = Duration::from_millis(100);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(30);
-const WINDOW_CLOSE_EXIT_WINDOW: Duration = Duration::from_millis(250);
+const INSTANCE_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const INSTANCE_LOCK_POLL: Duration = Duration::from_millis(25);
+const PILL_WIDTH: f64 = 360.0;
+const PILL_HEIGHT: f64 = 56.0;
+const SETTINGS_DEFAULT_WIDTH: f64 = 520.0;
+const SETTINGS_DEFAULT_HEIGHT: f64 = 720.0;
+const SETTINGS_MIN_WIDTH: f64 = 420.0;
+const SETTINGS_MIN_HEIGHT: f64 = 520.0;
 
 #[derive(Default, PartialEq, Eq, Clone)]
 struct TraySnapshot {
@@ -51,18 +58,20 @@ pub struct AppState {
     last_status: Mutex<Option<String>>,
     progress_text: Mutex<String>,
     progress_gen: AtomicU64,
+    pill_lock: Mutex<()>,
     tray_snapshot: Mutex<TraySnapshot>,
     tick_wake: Arc<tokio::sync::Notify>,
-    recent_window_close_at: Mutex<Option<Instant>>,
+    explicit_quit: AtomicBool,
     restarting_for_update: AtomicBool,
-    update_prompt_open: Arc<AtomicBool>,
     hotkey_item: MenuItem<tauri::Wry>,
     engine_item: MenuItem<tauri::Wry>,
     permission_item: MenuItem<tauri::Wry>,
     update_item: MenuItem<tauri::Wry>,
     update_action: MenuItem<tauri::Wry>,
     update: Arc<update::UpdateManager>,
-    _instance_lock: File,
+    instance_lock: Mutex<Option<File>>,
+    #[cfg(windows)]
+    ipc_server: Mutex<Option<ipc::ServerHandle>>,
 }
 struct DesktopClipboard(tauri::AppHandle);
 impl Clipboard for DesktopClipboard {
@@ -74,16 +83,80 @@ impl Clipboard for DesktopClipboard {
             .map_err(|_| Failure::Clipboard)
     }
 }
-fn show_pill(app: &tauri::AppHandle, text: &str) -> u64 {
+fn acquire_instance_lock(path: &std::path::Path, timeout: Duration) -> Result<File, &'static str> {
+    use fs2::FileExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options
+        .open(path)
+        .map_err(|_| "Cannot open instance lock")?;
+    let start = Instant::now();
+    loop {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok(lock),
+            Err(_) if start.elapsed() < timeout => {
+                std::thread::sleep(INSTANCE_LOCK_POLL);
+            }
+            Err(_) => return Err("Another ClipOCR instance owns this profile"),
+        }
+    }
+}
+
+fn release_instance_resources(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let gen = state.progress_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    *state
-        .progress_text
+    #[cfg(windows)]
+    if let Some(mut srv) = state
+        .ipc_server
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = text.to_owned();
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        srv.shutdown();
+    }
+    // Release instance.lock after shutting down IPC so a replacement instance
+    // spawned by self-update restart can bind both immediately.
+    drop(
+        state
+            .instance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn open_screen_recording_pane() {
+    tauri::async_runtime::spawn_blocking(|| {
+        if !capture::permission_granted() {
+            capture::request_permission();
+        }
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(core::PERMISSION_LINK)
+            .status();
+    });
+}
+
+fn show_pill_on_main(app: &tauri::AppHandle, gen: u64) {
+    let state = app.state::<AppState>();
+    let text = {
+        let _guard = state.pill_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.progress_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        state
+            .progress_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
     if app.get_webview_window("progress").is_some() {
-        let _ = app.emit_to("progress", "progress-text", text.to_owned());
-        return gen;
+        let _ = app.emit_to("progress", "progress-text", text);
+        return;
     }
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
@@ -97,7 +170,7 @@ fn show_pill(app: &tauri::AppHandle, text: &str) -> u64 {
     .resizable(false)
     .shadow(false)
     .focused(false)
-    .inner_size(220.0, 44.0)
+    .inner_size(PILL_WIDTH, PILL_HEIGHT)
     .background_color(tauri::window::Color(20, 20, 24, 255));
     if let Ok(Some(monitor)) = app.primary_monitor() {
         let p = monitor.position();
@@ -107,12 +180,56 @@ fn show_pill(app: &tauri::AppHandle, text: &str) -> u64 {
             monitor.size().width,
             monitor.scale_factor(),
         );
-        builder = builder.position(x, y);
+        let centered_x = x - (PILL_WIDTH - crate::geometry::PROGRESS_WIDTH) / 2.0;
+        builder = builder.position(centered_x, y);
     }
-    if let Ok(w) = builder.build() {
-        let _ = w.set_ignore_cursor_events(true);
-        let _ = app.emit_to("progress", "progress-text", text.to_owned());
+    match builder.build() {
+        Ok(w) => {
+            let _ = w.set_ignore_cursor_events(true);
+            let _ = app.emit_to("progress", "progress-text", text);
+        }
+        Err(_) => {
+            if app.get_webview_window("progress").is_some() {
+                let _ = app.emit_to("progress", "progress-text", text);
+            }
+        }
     }
+}
+
+fn destroy_pill_if_gen(app: &tauri::AppHandle, gen: u64) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_handle.state::<AppState>();
+        let should_destroy = {
+            let _guard = state.pill_lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.progress_gen.load(Ordering::SeqCst) == gen
+        };
+        if should_destroy {
+            if let Some(w) = app_handle.get_webview_window("progress") {
+                let _ = w.destroy();
+            }
+        }
+    });
+}
+
+fn show_pill(app: &tauri::AppHandle, text: &str) -> u64 {
+    let state = app.state::<AppState>();
+    let gen = {
+        let _guard = state.pill_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let gen = state.progress_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *state
+            .progress_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = text.to_owned();
+        gen
+    };
+    // Dispatch window create/reuse onto the main thread so creation, reuse,
+    // and destruction are strictly serialized without holding `pill_lock`
+    // across main-thread window calls.
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_pill_on_main(&app_handle, gen);
+    });
     gen
 }
 struct DesktopFeedback(tauri::AppHandle);
@@ -130,11 +247,7 @@ impl Drop for ProgressIndicator {
         // cleaning up promptly on unwind/cancellation.
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(PROGRESS_DROP_GRACE).await;
-            if app.state::<AppState>().progress_gen.load(Ordering::SeqCst) == gen {
-                if let Some(w) = app.get_webview_window("progress") {
-                    let _ = w.destroy();
-                }
-            }
+            destroy_pill_if_gen(&app, gen);
         });
     }
 }
@@ -196,8 +309,42 @@ fn diagnostic_status_label(out: &Outcome) -> String {
     }
 }
 
+fn diagnostics_view(state: &AppState) -> DiagnosticsView {
+    DiagnosticsView {
+        ipc_bound: state.ipc_bound.load(Ordering::SeqCst),
+        autostart_active: state.autostart_active.load(Ordering::SeqCst),
+        permission_granted: capture::permission_granted(),
+        last_status: state
+            .last_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        hotkey_error: state
+            .hotkey_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    }
+}
+
+fn emit_diagnostics(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let _ = app.emit_to("settings", "diagnostics-updated", diagnostics_view(&state));
+}
+
 pub async fn run_capture(app: &tauri::AppHandle) -> Outcome {
     let state = app.state::<AppState>();
+    // Reject captures while a signed self-update is downloading, installing,
+    // or restarting so updates never race with live pickers or OCR workers.
+    if state.update.is_installing() || state.restarting_for_update.load(Ordering::SeqCst) {
+        let out = Outcome::new(Status::InProgress);
+        *state.last_status.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(diagnostic_status_label(&out));
+        emit_diagnostics(app);
+        refresh_menu(app);
+        show_status_pill(app, "Update in progress");
+        return out;
+    }
     let config = state
         .config
         .lock()
@@ -227,6 +374,7 @@ pub async fn run_capture(app: &tauri::AppHandle) -> Outcome {
     };
     *state.last_status.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(diagnostic_status_label(&out));
+    emit_diagnostics(app);
     state.tick_wake.notify_one();
     refresh_menu(app);
     notify(app, &out);
@@ -251,11 +399,7 @@ fn show_status_pill(app: &tauri::AppHandle, message: &str) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(STATUS_PILL_DURATION).await;
-        if app.state::<AppState>().progress_gen.load(Ordering::SeqCst) == gen {
-            if let Some(w) = app.get_webview_window("progress") {
-                let _ = w.destroy();
-            }
-        }
+        destroy_pill_if_gen(&app, gen);
     });
 }
 
@@ -310,13 +454,14 @@ fn open_release_page(url: &str) {
 }
 
 /// Resident tick: run the update manager's cadence (deferred while a
-/// capture/OCR lease is held), push status transitions to Settings, and refresh
-/// the tray. No network in the startup critical path.
+/// capture/OCR lease is held or a confirmation dialog is open), push status
+/// transitions to Settings, and refresh the tray. No network in the startup
+/// critical path.
 fn update_tick(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let manager = state.update.clone();
     let busy = state.pipeline.busy();
-    if let Some(lease) = manager.tick(Instant::now(), update::current_jitter(), busy) {
+    if let Some(lease) = manager.tick(Instant::now(), busy) {
         refresh_menu(app);
         let _ = app.emit_to("settings", "update-state", update_view(&manager));
         let app = app.clone();
@@ -336,6 +481,21 @@ fn update_tick(app: &tauri::AppHandle) {
     }
 }
 
+fn linux_capture_label(wayland_display: Option<&str>, x11_display: Option<&str>) -> &'static str {
+    if wayland_display.is_some_and(|v| !v.trim().is_empty()) {
+        "Capture: Wayland (grim/slurp or portal)"
+    } else if x11_display.is_some_and(|v| !v.trim().is_empty()) {
+        "Capture: X11 (maim)"
+    } else {
+        "⚠ Capture: no display session detected"
+    }
+}
+
+fn is_wayland_session() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.trim().is_empty())
+}
+
 fn refresh_menu(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let config = state
@@ -351,13 +511,13 @@ fn refresh_menu(app: &tauri::AppHandle) {
     // Never hold a state mutex while calling a main-thread menu API: the main
     // thread can simultaneously be servicing a Settings command needing it.
     let active = state.hotkey_active.load(Ordering::SeqCst);
-    let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland = is_wayland_session();
     let update_status = state.update.status();
     let permission = capture::permission_granted();
+    let hotkey_display = config::display_hotkey(&config.hotkey);
 
     let hotkey_text = format!(
-        "Hotkey: {}{}",
-        config::display_hotkey(&config.hotkey),
+        "Hotkey: {hotkey_display}{}",
         if wayland {
             " (compositor bind)"
         } else if active {
@@ -397,36 +557,40 @@ fn refresh_menu(app: &tauri::AppHandle) {
             "⚠ Screen Recording REQUIRED — Open Settings"
         }
     } else if cfg!(target_os = "linux") {
-        "Capture: grim + slurp (Wayland)"
+        let wl = std::env::var("WAYLAND_DISPLAY").ok();
+        let x11 = std::env::var("DISPLAY").ok();
+        linux_capture_label(wl.as_deref(), x11.as_deref())
     } else if cfg!(target_os = "windows") {
         "Capture: crosshair region"
     } else {
         "⚠ Capture unsupported on this platform"
     }
     .to_owned();
-    let base = if cfg!(not(any(
+    let base: String = if cfg!(not(any(
         target_os = "macos",
         target_os = "linux",
         target_os = "windows"
     ))) {
-        "ClipOCR — unsupported platform"
+        "ClipOCR — unsupported platform".into()
     } else if !permission && cfg!(target_os = "macos") {
-        "ClipOCR — Screen Recording permission required"
+        "ClipOCR — Screen Recording permission required".into()
     } else if wayland {
-        "ClipOCR — Wayland: bind Ctrl+Alt+X to clipocr --capture-ocr in your compositor"
+        format!(
+            "ClipOCR — Wayland: bind {hotkey_display} to clipocr --capture-ocr in your compositor"
+        )
     } else if !active {
-        "ClipOCR — hotkey INACTIVE; use tray Capture"
+        "ClipOCR — hotkey INACTIVE; use tray Capture".into()
     } else {
-        "ClipOCR — on-device OCR"
+        "ClipOCR — on-device OCR".into()
     };
     // Update text only ever APPENDS in the no-warning branch; it
     // never displaces a capture warning.
     let tooltip = if let (update::UpdateStatus::Available { latest }, "ClipOCR — on-device OCR") =
-        (&update_status, base)
+        (&update_status, base.as_str())
     {
         format!("{base} — update v{latest} available")
     } else {
-        base.to_owned()
+        base
     };
 
     let next = TraySnapshot {
@@ -475,24 +639,37 @@ fn engine_label() -> &'static str {
     }
 }
 fn sync_hotkey(app: &tauri::AppHandle, config: &Config) {
+    let state = app.state::<AppState>();
     let shortcuts = app.global_shortcut();
-    let unreg_ok = shortcuts.unregister_all();
-    let reg = unreg_ok.and_then(|_| shortcuts.register(config::resolve_hotkey(&config.hotkey)));
-    // On Wayland the X11 grab registers but never receives key events (the
-    // compositor routes keys to native Wayland clients), so it is effectively
-    // inactive: users bind `clipocr --capture-ocr` in their compositor instead.
-    let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let active = reg.is_ok() && !wayland;
-    let error = if wayland {
-        Some("Wayland session (bind shortcut in compositor)".to_owned())
-    } else if reg.is_err() {
+    // On Wayland the X11 grab never receives native Wayland key events; users
+    // bind `clipocr --capture-ocr` in their compositor instead. Skip calling
+    // `register(...)` so we never grab keys under XWayland.
+    if is_wayland_session() {
+        let _ = shortcuts.unregister_all();
+        state.hotkey_active.store(false, Ordering::SeqCst);
+        *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("Wayland session (bind shortcut in compositor)".to_owned());
+        emit_diagnostics(app);
+        return;
+    }
+    if shortcuts.unregister_all().is_err() {
+        // Keep existing `hotkey_active` rather than falsely claiming inactive
+        // while the previous shortcut may still be registered.
+        *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("Could not release previous shortcut before re-registering".to_owned());
+        emit_diagnostics(app);
+        return;
+    }
+    let reg = shortcuts.register(config::resolve_hotkey(&config.hotkey));
+    let active = reg.is_ok();
+    let error = if reg.is_err() {
         Some("Shortcut registration failed (conflict or unavailable)".to_owned())
     } else {
         None
     };
-    let state = app.state::<AppState>();
     state.hotkey_active.store(active, Ordering::SeqCst);
     *state.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    emit_diagnostics(app);
 }
 fn open_settings(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
@@ -508,7 +685,8 @@ fn open_settings(app: &tauri::AppHandle) {
         tauri::WebviewUrl::App("index.html#settings".into()),
     )
     .title("ClipOCR Settings")
-    .inner_size(500.0, 680.0)
+    .inner_size(SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT)
+    .min_inner_size(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)
     .resizable(true)
     .build();
 }
@@ -533,6 +711,7 @@ pub struct SettingsView {
 pub struct DiagnosticsView {
     pub ipc_bound: bool,
     pub autostart_active: bool,
+    pub permission_granted: bool,
     pub last_status: Option<String>,
     pub hotkey_error: Option<String>,
 }
@@ -601,7 +780,7 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     use tauri_plugin_updater::UpdaterExt;
 
-    let (latest, notes_url, prompt_flag) = {
+    let (latest, notes_url, update_mgr) = {
         let state = app.state::<AppState>();
         if state.pipeline.busy() {
             return Err("Wait for the current capture to finish before updating".into());
@@ -613,11 +792,7 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
             update::UpdateStatus::Available { latest } => latest,
             _ => return Err("No update available".into()),
         };
-        (
-            latest,
-            state.update.notes_url(),
-            state.update_prompt_open.clone(),
-        )
+        (latest, state.update.notes_url(), state.update.clone())
     };
 
     if !update::UpdateManager::self_update_supported() {
@@ -627,7 +802,9 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let Some(_prompt_guard) = core::InFlightGuard::acquire(&prompt_flag) else {
+    // Hold the confirmation guard across the modal dialog and `begin_download`
+    // so `UpdateManager::tick` cannot clobber `Available` while awaiting user input.
+    let Some(_prompt_guard) = update_mgr.acquire_confirmation_guard() else {
         return Err("Update confirmation already open".into());
     };
 
@@ -655,7 +832,7 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
             return Err("Wait for the current capture to finish before updating".into());
         }
         if !state.update.begin_download(latest.clone()) {
-            return Err("Update already in progress".into());
+            return Err("Update is no longer available — check for updates again".into());
         }
         let _ = app.emit_to("settings", "update-state", update_view(&state.update));
     }
@@ -672,7 +849,31 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
             show_status_pill(app, reason.label());
         };
 
-        let updater = match app_handle.updater() {
+        // Note on redirect policy (tauri-plugin-updater 2.14.1):
+        // `UpdaterBuilder::configure_client` exposes `reqwest::ClientBuilder`,
+        // which is not re-exported by `tauri_plugin_updater` (and `reqwest` is
+        // not a direct crate dependency). Redirect/download safety is enforced
+        // by: (1) pinning the manifest endpoint to ClipOCR's GitHub release URL,
+        // (2) strictly validating `upd.version == latest` and
+        // `update::is_allowed_download_url(upd.download_url)` (scoping
+        // `github.com` to `/cortexuvula/clip-ocr/releases/download/`), and
+        // (3) mandatory Ed25519 minisign signature verification before install.
+        let exit_app = app_handle.clone();
+        let updater = match app_handle
+            .updater_builder()
+            .on_before_exit(move || {
+                // Windows NSIS/WiX installer exits via std::process::exit(0);
+                // ensure no active capture is killed and release instance.lock
+                // + named pipe before the replacement binary launches.
+                let state = exit_app.state::<AppState>();
+                while state.pipeline.busy() {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                release_instance_resources(&exit_app);
+                exit_app.cleanup_before_exit();
+            })
+            .build()
+        {
             Ok(u) => u,
             Err(err) => {
                 fail_with(&app_handle, classify_updater_error(&err));
@@ -682,7 +883,9 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
         let upd = match updater.check().await {
             Ok(Some(upd)) => upd,
             Ok(None) => {
-                fail_with(&app_handle, update::CheckReason::Unavailable);
+                // Record an install-phase failure so Settings displays an
+                // install failure rather than "Could not check for updates".
+                fail_with(&app_handle, update::CheckReason::InstallFailed);
                 return;
             }
             Err(err) => {
@@ -690,7 +893,8 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
                 return;
             }
         };
-        if update::is_newer(&upd.version, env!("CARGO_PKG_VERSION")) != Some(true)
+        if upd.version != latest
+            || update::is_newer(&upd.version, env!("CARGO_PKG_VERSION")) != Some(true)
             || !update::is_allowed_download_url(upd.download_url.as_str())
         {
             fail_with(&app_handle, update::CheckReason::VerificationFailed);
@@ -739,6 +943,11 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
                 },
                 move || {
                     let state = finish_app.state::<AppState>();
+                    // Wait for any capture that started in the narrow window
+                    // before `begin_download` to settle before entering install.
+                    while state.pipeline.busy() {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                     // Windows `download_and_install` may exit the app inside
                     // `install_inner` after launching the installer; allow clean exit.
                     state.restarting_for_update.store(true, Ordering::SeqCst);
@@ -752,10 +961,16 @@ async fn start_confirmed_update(app: tauri::AppHandle) -> Result<(), String> {
 
         match res {
             Ok(()) => {
+                // Verify no capture is still active, then release instance.lock
+                // (and Windows named pipe) BEFORE spawning the replacement binary.
+                while app_handle.state::<AppState>().pipeline.busy() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
                 app_handle
                     .state::<AppState>()
                     .restarting_for_update
                     .store(true, Ordering::SeqCst);
+                release_instance_resources(&app_handle);
                 app_handle.restart();
             }
             Err(err) => {
@@ -774,9 +989,34 @@ fn progress_message(state: tauri::State<'_, AppState>) -> String {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
+fn should_sync_autostart(prev_cfg: bool, new_cfg: bool, active: bool) -> bool {
+    new_cfg != prev_cfg || (new_cfg && !active)
+}
+
+#[tauri::command]
+fn open_screen_recording_settings(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let _ = &app;
+    if window.label() != "settings" {
+        return Err("Settings window required".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        open_screen_recording_pane();
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Not applicable on this platform".into())
+    }
+}
+
 #[tauri::command]
 fn load_settings(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<SettingsView, String> {
     if window.label() != "settings" {
@@ -795,6 +1035,7 @@ fn load_settings(
         cfg.resolve_language(&languages);
         cfg.clone()
     };
+    let mut cleared_warning = false;
     if !state.config_blocked.load(Ordering::SeqCst) && config.validate(&languages).is_ok() {
         let mut warn = state
             .config_error
@@ -806,22 +1047,13 @@ fn load_settings(
                 | Some("Secondary language is not supported by this platform's OCR engine")
         ) {
             *warn = None;
+            cleared_warning = true;
         }
     }
-    let diagnostics = DiagnosticsView {
-        ipc_bound: state.ipc_bound.load(Ordering::SeqCst),
-        autostart_active: state.autostart_active.load(Ordering::SeqCst),
-        last_status: state
-            .last_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-        hotkey_error: state
-            .hotkey_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-    };
+    if cleared_warning {
+        refresh_menu(&app);
+    }
+    let diagnostics = diagnostics_view(&state);
     Ok(SettingsView {
         hotkey_display: config::display_hotkey(&config.hotkey),
         config,
@@ -863,21 +1095,40 @@ async fn save_settings(
     config.resolve_language(&languages);
     let new_engine = engine::create(config.engine)
         .map_err(|_| "Engine is not shipped on this platform".to_owned())?;
+    let prev_launch_at_login = state
+        .config
+        .lock()
+        .map_err(|_| "Settings unavailable")?
+        .launch_at_login;
+    let prev_autostart_active = state.autostart_active.load(Ordering::SeqCst);
+    let sync_autostart = should_sync_autostart(
+        prev_launch_at_login,
+        config.launch_at_login,
+        prev_autostart_active,
+    );
     {
         let autostart = app.autolaunch();
-        let was_enabled = autostart
-            .is_enabled()
-            .map_err(|_| "Cannot query launch-at-login")?;
-        if was_enabled != config.launch_at_login {
-            if config.launch_at_login {
-                autostart.enable()
+        let mut toggled_from: Option<bool> = None;
+        if sync_autostart {
+            let was_enabled = if !config.launch_at_login && !prev_autostart_active {
+                autostart.is_enabled().unwrap_or(false)
             } else {
-                autostart.disable()
+                autostart
+                    .is_enabled()
+                    .map_err(|_| "Cannot query launch-at-login")?
+            };
+            if was_enabled != config.launch_at_login {
+                if config.launch_at_login {
+                    autostart.enable()
+                } else {
+                    autostart.disable()
+                }
+                .map_err(|_| "Cannot change launch-at-login")?;
+                toggled_from = Some(was_enabled);
             }
-            .map_err(|_| "Cannot change launch-at-login")?;
         }
         if let Err(e) = config.save(&state.root) {
-            if was_enabled != config.launch_at_login {
+            if let Some(was_enabled) = toggled_from {
                 let _ = if was_enabled {
                     autostart.enable()
                 } else {
@@ -886,9 +1137,11 @@ async fn save_settings(
             }
             return Err(e);
         }
-        state
-            .autostart_active
-            .store(config.launch_at_login, Ordering::SeqCst);
+        if sync_autostart {
+            state
+                .autostart_active
+                .store(config.launch_at_login, Ordering::SeqCst);
+        }
         *state.config.lock().map_err(|_| "Settings unavailable")? = config.clone();
         *state
             .config_error
@@ -906,7 +1159,7 @@ async fn save_settings(
     sync_hotkey(&app, &config);
     refresh_menu(&app);
     drop(save_guard);
-    load_settings(window, state)
+    load_settings(window, app, state)
 }
 #[tauri::command]
 async fn selftest_capture(
@@ -999,22 +1252,13 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
             request_update_check,
             open_update_page,
             install_update,
-            progress_message
+            progress_message,
+            open_screen_recording_settings
         ])
         .setup(move |app| {
-            use fs2::FileExt;
             storage::assure_private_dir(&root)
                 .map_err(|_| "Unsafe application data directory (requires owner-only 0700)")?;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let lock = options.open(root.join("instance.lock"))?;
-            lock.try_lock_exclusive()
-                .map_err(|_| "Another ClipOCR instance owns this profile")?;
+            let lock = acquire_instance_lock(&root.join("instance.lock"), INSTANCE_LOCK_TIMEOUT)?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let dir = storage::capture_dir(&root)
@@ -1102,18 +1346,20 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 last_status: Mutex::new(None),
                 progress_text: Mutex::new("Recognizing text…".to_owned()),
                 progress_gen: AtomicU64::new(0),
+                pill_lock: Mutex::new(()),
                 tray_snapshot: Mutex::new(TraySnapshot::default()),
                 tick_wake: Arc::new(tokio::sync::Notify::new()),
-                recent_window_close_at: Mutex::new(None),
+                explicit_quit: AtomicBool::new(false),
                 restarting_for_update: AtomicBool::new(false),
-                update_prompt_open: Arc::new(AtomicBool::new(false)),
                 hotkey_item,
                 engine_item,
                 permission_item,
                 update_item,
                 update_action,
                 update: update_manager,
-                _instance_lock: lock,
+                instance_lock: Mutex::new(Some(lock)),
+                #[cfg(windows)]
+                ipc_server: Mutex::new(None),
             });
             // Small generated icon; no external assets needed.
             // A filled square with two text lines — reads clearly as "OCR" at
@@ -1145,16 +1391,7 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                         "settings" => open_settings(app),
                         "permission" => {
                             #[cfg(target_os = "macos")]
-                            {
-                                tauri::async_runtime::spawn_blocking(|| {
-                                    if !capture::permission_granted() {
-                                        capture::request_permission();
-                                    }
-                                    let _ = std::process::Command::new("/usr/bin/open")
-                                        .arg(core::PERMISSION_LINK)
-                                        .status();
-                                });
-                            }
+                            open_screen_recording_pane();
                         }
                         "update_action" => {
                             let state = app.state::<AppState>();
@@ -1190,16 +1427,15 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                             open_settings(app);
                         }
                         "quit" => {
-                            if app
-                                .state::<AppState>()
-                                .pipeline
-                                .in_flight
-                                .load(Ordering::SeqCst)
-                            {
-                                // Let the picker finish/cancel and reap its child before
+                            let state = app.state::<AppState>();
+                            if state.pipeline.busy() {
+                                // Let the picker/OCR finish/cancel and reap its child before
                                 // orderly exit. Force-kill remains outside RAII guarantees.
                                 notify(app, &Outcome::new(Status::InProgress));
+                            } else if state.update.is_installing() {
+                                show_status_pill(app, "Update in progress");
                             } else {
+                                state.explicit_quit.store(true, Ordering::SeqCst);
                                 app.exit(0);
                             }
                         }
@@ -1230,7 +1466,7 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 app.state::<AppState>()
                     .config_error
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .get_or_insert_with(|| {
                         "Launch-at-login could not be applied; save Settings to retry".into()
                     });
@@ -1239,18 +1475,44 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
             #[cfg(unix)]
             {
                 let listener = ipc::bind(&root).map_err(|_| "Cannot bind private CLI socket")?;
+                app.state::<AppState>()
+                    .ipc_bound
+                    .store(true, Ordering::SeqCst);
                 let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(ipc::serve(listener, Arc::new(AppRequest(app_handle))));
+                tauri::async_runtime::spawn(async move {
+                    let exit_handle = app_handle.clone();
+                    ipc::serve(listener, Arc::new(AppRequest(app_handle))).await;
+                    exit_handle
+                        .state::<AppState>()
+                        .ipc_bound
+                        .store(false, Ordering::SeqCst);
+                    emit_diagnostics(&exit_handle);
+                });
             }
             #[cfg(windows)]
             {
                 let app_handle = app.handle().clone();
-                ipc::spawn_server(root.clone(), Arc::new(AppRequest(app_handle)))
-                    .map_err(|_| "Cannot bind private CLI pipe")?;
+                let exit_handle = app.handle().clone();
+                let server = ipc::spawn_server_with_exit_hook(
+                    root.clone(),
+                    Arc::new(AppRequest(app_handle)),
+                    move || {
+                        exit_handle
+                            .state::<AppState>()
+                            .ipc_bound
+                            .store(false, Ordering::SeqCst);
+                        emit_diagnostics(&exit_handle);
+                    },
+                )
+                .map_err(|_| "Cannot bind private CLI pipe")?;
+                *app.state::<AppState>()
+                    .ipc_server
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(server);
+                app.state::<AppState>()
+                    .ipc_bound
+                    .store(true, Ordering::SeqCst);
             }
-            app.state::<AppState>()
-                .ipc_bound
-                .store(true, Ordering::SeqCst);
             let handle = app.handle().clone();
             let wake = app.state::<AppState>().tick_wake.clone();
             tauri::async_runtime::spawn(async move {
@@ -1281,12 +1543,6 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } => {
-                if app.webview_windows().len() <= 1 {
-                    *app.state::<AppState>()
-                        .recent_window_close_at
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                }
                 #[cfg(target_os = "macos")]
                 if (label == "settings" || label == "selftest")
                     && app.get_webview_window("settings").is_none()
@@ -1299,20 +1555,24 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
             }
             tauri::RunEvent::ExitRequested { code, api, .. } => {
                 let state = app.state::<AppState>();
-                let active = state.pipeline.in_flight.load(Ordering::SeqCst);
+                let active = state.pipeline.busy();
+                let installing = state.update.is_installing();
+                let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
                 let restarting = state.restarting_for_update.load(Ordering::SeqCst);
-                let from_window_close = state
-                    .recent_window_close_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some_and(|t| t.elapsed() < WINDOW_CLOSE_EXIT_WINDOW);
-                if prevent_resident_exit(code, active, from_window_close, restarting) {
+                if prevent_resident_exit(code, active, installing, explicit_quit, restarting) {
                     api.prevent_exit();
-                    if active && !from_window_close {
-                        notify(app, &Outcome::new(Status::InProgress));
+                    if code.is_some() || explicit_quit {
+                        if active {
+                            notify(app, &Outcome::new(Status::InProgress));
+                        } else if installing {
+                            show_status_pill(app, "Update in progress");
+                        }
+                        state.explicit_quit.store(false, Ordering::SeqCst);
                     }
                 }
+            }
+            tauri::RunEvent::Exit => {
+                release_instance_resources(app);
             }
             _ => {}
         });
@@ -1322,33 +1582,105 @@ pub fn run(root: PathBuf, selftest: bool) -> Result<(), Box<dyn std::error::Erro
 fn prevent_resident_exit(
     code: Option<i32>,
     capture_active: bool,
-    from_window_close: bool,
+    update_installing: bool,
+    explicit_quit: bool,
     restarting_for_update: bool,
 ) -> bool {
+    // Never terminate mid-capture (even if a restart flag is set) so the picker
+    // child is reaped and temporary capture files are cleaned up.
+    if capture_active {
+        return true;
+    }
+    // Self-update restart exits cleanly once no capture is active.
     if restarting_for_update {
         return false;
     }
-    // Only block ExitRequested while a capture is active (so the picker child
-    // is reaped and its capture file removed) or when closing the last
-    // on-demand window (Settings/progress/selftest) triggered code=None. Idle
-    // Cmd+Q, OS logout/shutdown, and explicit tray Quit exit cleanly.
-    capture_active || (code.is_none() && from_window_close)
+    // Do not abort an in-progress update download/install on user quit.
+    if update_installing {
+        return true;
+    }
+    // Resident tray app: never exit merely because the last on-demand window
+    // closed with `code: None`; exit only on explicit quit or `code.is_some()`.
+    code.is_none() && !explicit_quit
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn last_window_closing_never_exits_the_resident_while_idle_quit_and_update_restart_exit() {
-        assert!(prevent_resident_exit(None, false, true, false));
-        assert!(prevent_resident_exit(None, true, true, false));
-        assert!(prevent_resident_exit(None, true, false, false));
-        assert!(!prevent_resident_exit(None, false, false, false));
-        assert!(prevent_resident_exit(Some(0), true, false, false));
-        assert!(!prevent_resident_exit(Some(0), false, false, false));
-        // Self-update restart always allows exit cleanly.
-        assert!(!prevent_resident_exit(None, false, true, true));
-        assert!(!prevent_resident_exit(Some(0), false, false, true));
-        assert!(!prevent_resident_exit(None, true, false, true));
+        // Window close (`code: None`, `explicit_quit: false`) always stays resident.
+        assert!(prevent_resident_exit(None, false, false, false, false));
+        assert!(prevent_resident_exit(None, true, false, false, false));
+        assert!(prevent_resident_exit(None, false, true, false, false));
+
+        // Explicit quit / `code: Some(0)` exits when idle, but blocks while capturing or installing.
+        assert!(!prevent_resident_exit(None, false, false, true, false));
+        assert!(!prevent_resident_exit(Some(0), false, false, false, false));
+        assert!(!prevent_resident_exit(Some(0), false, false, true, false));
+        assert!(prevent_resident_exit(Some(0), true, false, true, false));
+        assert!(prevent_resident_exit(Some(0), false, true, true, false));
+        assert!(prevent_resident_exit(None, false, true, true, false));
+
+        // Self-update restart exits cleanly when idle (even while update_installing=true),
+        // but NEVER bypasses capture_active mid-capture.
+        assert!(!prevent_resident_exit(None, false, true, false, true));
+        assert!(!prevent_resident_exit(Some(0), false, true, false, true));
+        assert!(prevent_resident_exit(None, true, true, false, true));
+        assert!(prevent_resident_exit(Some(0), true, true, false, true));
+    }
+
+    #[test]
+    fn acquire_instance_lock_retries_until_parent_releases_and_times_out_when_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("instance.lock");
+
+        // Holding the lock past timeout fails with the single-instance message.
+        let held = acquire_instance_lock(&lock_path, Duration::from_millis(100)).unwrap();
+        let err = acquire_instance_lock(&lock_path, Duration::from_millis(80)).unwrap_err();
+        assert_eq!(err, "Another ClipOCR instance owns this profile");
+
+        // Releasing the lock mid-retry window lets the replacement acquire it.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        let acquired = acquire_instance_lock(&lock_path, Duration::from_secs(2))
+            .expect("replacement process must acquire lock once parent drops it");
+        releaser.join().unwrap();
+        drop(acquired);
+    }
+
+    #[test]
+    fn should_sync_autostart_only_probes_when_changed_or_retrying_failed_enable() {
+        // Unchanged false -> skip (never block saving other settings on broken autostart).
+        assert!(!should_sync_autostart(false, false, false));
+        assert!(!should_sync_autostart(false, false, true));
+        // Unchanged true when already active -> skip.
+        assert!(!should_sync_autostart(true, true, true));
+        // Unchanged true when boot enable failed -> retry on Save.
+        assert!(should_sync_autostart(true, true, false));
+        // Any actual toggle -> sync.
+        assert!(should_sync_autostart(false, true, false));
+        assert!(should_sync_autostart(false, true, true));
+        assert!(should_sync_autostart(true, false, true));
+        assert!(should_sync_autostart(true, false, false));
+    }
+
+    #[test]
+    fn linux_capture_label_reflects_active_display_session() {
+        assert_eq!(
+            linux_capture_label(Some("wayland-0"), Some(":0")),
+            "Capture: Wayland (grim/slurp or portal)"
+        );
+        assert_eq!(
+            linux_capture_label(Some("  "), Some(":0")),
+            "Capture: X11 (maim)"
+        );
+        assert_eq!(linux_capture_label(None, Some(":0")), "Capture: X11 (maim)");
+        assert_eq!(
+            linux_capture_label(None, None),
+            "⚠ Capture: no display session detected"
+        );
     }
     #[test]
     fn updater_errors_classify_into_typed_verification_download_and_install_reasons() {

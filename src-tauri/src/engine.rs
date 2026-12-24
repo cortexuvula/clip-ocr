@@ -253,6 +253,135 @@ fn preprocess_for_tesseract(img: &image::DynamicImage) -> (u32, u32, Vec<u8>) {
     }
 }
 
+/// Mirror of `tessdata::is_plain_language`: refuse anything that is not a plain
+/// single-token language identifier before passing it to libtesseract when
+/// `datapath` is `None`.
+#[cfg(any(target_os = "linux", test))]
+fn is_plain_language(lang: &str) -> bool {
+    !lang.is_empty()
+        && !lang.starts_with('.')
+        && lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Map a configured language tag onto the code tesseract's traineddata
+/// files are named after (ISO 639-2/T), so a config written for macOS
+/// Vision keeps working on Linux: `en-US`, `fr-CA` and `de` all have to
+/// find `eng`, `fra` and `deu`.
+///
+/// Only the primary BCP-47 subtag is considered (`fr-CA` → `fr`), while a
+/// `traineddata` code keeps its underscore (`chi_sim` → itself).
+///
+/// An unrecognised tag is returned with only its primary subtag (`xx-YY` →
+/// `xx`) so the engine fails loudly at init. It is never rewritten to
+/// English: copying text in the wrong language is worse than copying
+/// nothing, and a silent fallback would turn a missing language pack into
+/// plausible-looking garbage. Codes that name more than one model are
+/// deliberately not guessed — `zh` would have to pick chi_sim or chi_tra,
+/// and `sr` would have to pick srp (Cyrillic) or srp_latn (Latin), where
+/// guessing puts the wrong *script* on the clipboard with no error. Those
+/// must be configured as the traineddata code itself.
+#[cfg(any(target_os = "linux", test))]
+fn normalize_linux_tag(code: &str) -> String {
+    let primary = code
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mapped = match primary.as_str() {
+        "" | "en" | "us" => "eng",
+        "af" => "afr",
+        "ar" => "ara",
+        "bg" => "bul",
+        "bn" => "ben",
+        "ca" => "cat",
+        "cs" => "ces",
+        "cy" => "cym",
+        "da" => "dan",
+        "de" | "deu" | "ger" => "deu",
+        "el" => "ell",
+        "es" => "spa",
+        "et" => "est",
+        "eu" => "eus",
+        "fa" => "fas",
+        "fi" => "fin",
+        "fr" | "fra" | "fre" => "fra",
+        "ga" => "gle",
+        "gl" => "glg",
+        "gu" => "guj",
+        "he" => "heb",
+        "hi" => "hin",
+        "hr" => "hrv",
+        "hu" => "hun",
+        "hy" => "hye",
+        "id" => "ind",
+        "is" => "isl",
+        "it" => "ita",
+        "ja" => "jpn",
+        "ka" => "kat",
+        "kk" => "kaz",
+        "km" => "khm",
+        "kn" => "kan",
+        "ko" => "kor",
+        "ky" => "kir",
+        "lo" => "lao",
+        "lt" => "lit",
+        "lv" => "lav",
+        "mk" => "mkd",
+        "ml" => "mal",
+        "mn" => "mon",
+        "mr" => "mar",
+        "ms" => "msa",
+        "mt" => "mlt",
+        "my" => "mya",
+        "ne" => "nep",
+        "nl" => "nld",
+        "no" => "nor",
+        "pa" => "pan",
+        "pl" => "pol",
+        "pt" => "por",
+        "ro" => "ron",
+        "ru" => "rus",
+        "si" => "sin",
+        "sk" => "slk",
+        "sl" => "slv",
+        "sq" => "sqi",
+        "sv" => "swe",
+        "sw" => "swa",
+        "ta" => "tam",
+        "te" => "tel",
+        "th" => "tha",
+        "tl" => "fil",
+        "tr" => "tur",
+        "uk" => "ukr",
+        "ur" => "urd",
+        "uz" => "uzb",
+        "vi" => "vie",
+        other => return other.to_owned(),
+    };
+    mapped.to_owned()
+}
+
+/// Convert a resolved tessdata directory to a UTF-8 `String` without lossy
+/// U+FFFD replacement so non-UTF-8 `TESSDATA_PREFIX` values fail cleanly to
+/// `None` instead of passing a corrupted path to libtesseract.
+#[cfg(any(target_os = "linux", test))]
+fn path_to_utf8(path: &std::path::Path) -> Option<String> {
+    path.to_str().map(str::to_owned)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn normalize(code: &str) -> String {
+    normalize_linux_tag(code)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn datapath_for(dirs: &[std::path::PathBuf], lang: &str) -> Option<String> {
+    crate::tessdata::resolve_in(dirs, lang).and_then(|p| path_to_utf8(&p))
+}
+
 /// Join a primary Tesseract language code with deduplicated, resolved secondary
 /// language codes using Tesseract's `+` multi-language syntax (`eng+deu`).
 #[cfg(any(target_os = "linux", test))]
@@ -263,13 +392,68 @@ fn join_tesseract_languages(
 ) -> String {
     let mut langs = vec![primary.to_owned()];
     for raw in secondary {
-        if let Some(code) = resolve_secondary(raw) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(code) = resolve_secondary(trimmed) {
             if !code.is_empty() && !langs.contains(&code) {
                 langs.push(code);
             }
         }
     }
     langs.join("+")
+}
+
+/// Resolve `(tesseract_lang_spec, optional_datapath)` for `options` against
+/// `dirs`, skipping empty/whitespace-only secondary entries and validating
+/// language tokens with `is_plain_language` whenever `datapath` is `None`.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_tesseract_spec(
+    options: &RecognizeOptions,
+    dirs: &[std::path::PathBuf],
+) -> Result<(String, Option<String>), Failure> {
+    let language = options.language.as_str();
+    let (primary, datapath) = if let Some(exact) = datapath_for(dirs, language) {
+        (language.to_owned(), Some(exact))
+    } else {
+        let lang = normalize(language);
+        let datapath = datapath_for(dirs, &lang);
+        (lang, datapath)
+    };
+    if datapath.is_none() && !is_plain_language(&primary) {
+        return Err(Failure::Engine);
+    }
+    let resolved_dir = datapath.as_deref().map(std::path::Path::new);
+    let mut resolved_secondaries = Vec::with_capacity(options.secondary_languages.len());
+    for raw in &options.secondary_languages {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(dir) = resolved_dir {
+            if crate::tessdata::has_language(dir, trimmed) {
+                resolved_secondaries.push(trimmed.to_owned());
+            } else {
+                let norm = normalize_linux_tag(trimmed);
+                if crate::tessdata::has_language(dir, &norm) {
+                    resolved_secondaries.push(norm);
+                }
+            }
+        } else if datapath_for(dirs, trimmed).is_some() {
+            resolved_secondaries.push(trimmed.to_owned());
+        } else {
+            let norm = normalize_linux_tag(trimmed);
+            if !is_plain_language(&norm) {
+                return Err(Failure::Engine);
+            }
+            resolved_secondaries.push(norm);
+        }
+    }
+    let lang = join_tesseract_languages(&primary, &resolved_secondaries, |code| {
+        Some(code.to_owned())
+    });
+    Ok((lang, datapath))
 }
 
 #[cfg(target_os = "linux")]
@@ -299,102 +483,8 @@ impl OcrEngine for TesseractEngine {
 mod linux {
     use super::*;
 
-    /// Map a configured language tag onto the code tesseract's traineddata
-    /// files are named after (ISO 639-2/T), so a config written for macOS
-    /// Vision keeps working on Linux: `en-US`, `fr-CA` and `de` all have to
-    /// find `eng`, `fra` and `deu`.
-    ///
-    /// Only the primary BCP-47 subtag is considered (`fr-CA` → `fr`), while a
-    /// `traineddata` code keeps its underscore (`chi_sim` → itself).
-    ///
-    /// An unrecognised tag is returned with only its primary subtag (`xx-YY` →
-    /// `xx`) so the engine fails loudly at init. It is never rewritten to
-    /// English: copying text in the wrong language is worse than copying
-    /// nothing, and a silent fallback would turn a missing language pack into
-    /// plausible-looking garbage. Codes that name more than one model are
-    /// deliberately not guessed — `zh` would have to pick chi_sim or chi_tra,
-    /// and `sr` would have to pick srp (Cyrillic) or srp_latn (Latin), where
-    /// guessing puts the wrong *script* on the clipboard with no error. Those
-    /// must be configured as the traineddata code itself.
     pub(super) fn normalize(code: &str) -> String {
-        let primary = code
-            .split('-')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let mapped = match primary.as_str() {
-            "" | "en" | "us" => "eng",
-            "af" => "afr",
-            "ar" => "ara",
-            "bg" => "bul",
-            "bn" => "ben",
-            "ca" => "cat",
-            "cs" => "ces",
-            "cy" => "cym",
-            "da" => "dan",
-            "de" | "deu" | "ger" => "deu",
-            "el" => "ell",
-            "es" => "spa",
-            "et" => "est",
-            "eu" => "eus",
-            "fa" => "fas",
-            "fi" => "fin",
-            "fr" | "fra" | "fre" => "fra",
-            "ga" => "gle",
-            "gl" => "glg",
-            "gu" => "guj",
-            "he" => "heb",
-            "hi" => "hin",
-            "hr" => "hrv",
-            "hu" => "hun",
-            "hy" => "hye",
-            "id" => "ind",
-            "is" => "isl",
-            "it" => "ita",
-            "ja" => "jpn",
-            "ka" => "kat",
-            "kk" => "kaz",
-            "km" => "khm",
-            "kn" => "kan",
-            "ko" => "kor",
-            "ky" => "kir",
-            "lo" => "lao",
-            "lt" => "lit",
-            "lv" => "lav",
-            "mk" => "mkd",
-            "ml" => "mal",
-            "mn" => "mon",
-            "mr" => "mar",
-            "ms" => "msa",
-            "mt" => "mlt",
-            "my" => "mya",
-            "ne" => "nep",
-            "nl" => "nld",
-            "no" => "nor",
-            "pa" => "pan",
-            "pl" => "pol",
-            "pt" => "por",
-            "ro" => "ron",
-            "ru" => "rus",
-            "si" => "sin",
-            "sk" => "slk",
-            "sl" => "slv",
-            "sq" => "sqi",
-            "sv" => "swe",
-            "sw" => "swa",
-            "ta" => "tam",
-            "te" => "tel",
-            "th" => "tha",
-            "tl" => "fil",
-            "tr" => "tur",
-            "uk" => "ukr",
-            "ur" => "urd",
-            "uz" => "uzb",
-            "vi" => "vie",
-            other => return other.to_owned(),
-        };
-        mapped.to_owned()
+        super::normalize(code)
     }
 
     /// `TESSDATA_PREFIX`, if the environment sets a non-empty value.
@@ -428,8 +518,9 @@ mod linux {
     /// those distributions and every capture reports `reason: engine` after the
     /// selection already succeeded. Always resolve explicitly; see
     /// `linux_tests::an_unusable_tessdata_prefix_does_not_break_ocr`.
+    #[cfg(test)]
     pub(super) fn datapath_for(dirs: &[std::path::PathBuf], lang: &str) -> Option<String> {
-        crate::tessdata::resolve_in(dirs, lang).map(|p| p.to_string_lossy().into_owned())
+        super::datapath_for(dirs, lang)
     }
 
     pub fn recognize(
@@ -450,29 +541,7 @@ mod linux {
         options: &RecognizeOptions,
         dirs: &[std::path::PathBuf],
     ) -> Result<OcrResult, Failure> {
-        let language = options.language.as_str();
-        let (primary, datapath) = if let Some(exact) = datapath_for(dirs, language) {
-            (language.to_owned(), Some(exact))
-        } else {
-            let lang = normalize(language);
-            let datapath = datapath_for(dirs, &lang);
-            (lang, datapath)
-        };
-        let resolved_dir = datapath.as_deref().map(std::path::Path::new);
-        let lang = join_tesseract_languages(&primary, &options.secondary_languages, |raw| {
-            if let Some(dir) = resolved_dir {
-                if crate::tessdata::has_language(dir, raw) {
-                    Some(raw.to_owned())
-                } else {
-                    let norm = normalize(raw);
-                    crate::tessdata::has_language(dir, &norm).then_some(norm)
-                }
-            } else if datapath_for(dirs, raw).is_some() {
-                Some(raw.to_owned())
-            } else {
-                Some(normalize(raw))
-            }
-        });
+        let (lang, datapath) = resolve_tesseract_spec(options, dirs)?;
         let decoded = decode_captured_image(image)?;
         let (width, height, gray) = preprocess_for_tesseract(&decoded);
         let width = i32::try_from(width).map_err(|_| Failure::Engine)?;
@@ -558,6 +627,55 @@ fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Choose the resampling filter for WinRT RGBA preprocessing: always use
+/// `Triangle` when downscaling either dimension (including wide tiny strips
+/// whose width exceeds `max_dim`), and `CatmullRom` only when upscaling.
+#[cfg(any(target_os = "windows", test))]
+fn winrt_resize_filter(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> image::imageops::FilterType {
+    if target_w < src_w || target_h < src_h {
+        image::imageops::FilterType::Triangle
+    } else {
+        image::imageops::FilterType::CatmullRom
+    }
+}
+
+/// Whether `winrt::recognize` may fall back to `TryCreateFromUserProfileLanguages()`
+/// when `TryCreateFromLanguage` fails for `requested`. Only an empty tag or the
+/// default `"en-US"` may fall back; explicit non-default languages must fail
+/// loudly with `Failure::Engine` instead of silently OCRing in the OS language.
+#[cfg(any(target_os = "windows", test))]
+fn winrt_allows_profile_fallback(requested: &str) -> bool {
+    let trimmed = requested.trim();
+    trimmed.is_empty() || trimmed == "en-US"
+}
+
+/// Resolve a WinRT OCR engine for `requested`: empty tags use the user profile
+/// languages directly; `"en-US"` tries `from_lang` and falls back to
+/// `from_profile`; any explicit non-default language uses `from_lang` only.
+#[cfg(any(target_os = "windows", test))]
+fn resolve_winrt_engine<E>(
+    requested: &str,
+    from_lang: impl FnOnce(&str) -> Option<E>,
+    from_profile: impl FnOnce() -> Option<E>,
+) -> Result<E, Failure> {
+    let trimmed = requested.trim();
+    let engine = if trimmed.is_empty() {
+        from_profile()
+    } else {
+        from_lang(trimmed).or_else(|| {
+            winrt_allows_profile_fallback(trimmed)
+                .then(from_profile)
+                .flatten()
+        })
+    };
+    engine.ok_or(Failure::Engine)
+}
+
 /// Prepare a raw RGBA8 region directly for WinRT `SoftwareBitmap` without any
 /// PNG encode/decode: scale down above `max_dim`, upscale+pad tiny crops
 /// (< 64 px tall), and convert RGBA8 -> BGRA8 premultiplied.
@@ -579,14 +697,11 @@ fn prepare_winrt_rgba(
     if let Some((sw, sh)) = fit_winrt_dimensions(width, height, max_dim) {
         let img =
             image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or(Failure::InvalidPng)?;
-        let filter = if tiny {
-            image::imageops::FilterType::CatmullRom
-        } else {
-            image::imageops::FilterType::Triangle
-        };
+        let downscaling = sw < width || sh < height;
+        let filter = winrt_resize_filter(width, height, sw, sh);
         let resized = image::imageops::resize(&img, sw, sh, filter);
         const PAD: u32 = 12;
-        if tiny {
+        if tiny && !downscaling {
             let pw = u64::from(sw) + u64::from(PAD) * 2;
             let ph = u64::from(sh) + u64::from(PAD) * 2;
             if pw <= u64::from(max_dim)
@@ -719,7 +834,10 @@ mod winrt {
                         .map_err(|_| Failure::Engine)
                 } else {
                     decoder
-                        .GetSoftwareBitmapAsync()
+                        .GetSoftwareBitmapConvertedAsync(
+                            BitmapPixelFormat::Bgra8,
+                            BitmapAlphaMode::Premultiplied,
+                        )
                         .map_err(|_| Failure::Engine)?
                         .join()
                         .map_err(|_| Failure::Engine)
@@ -733,13 +851,18 @@ mod winrt {
         options: &RecognizeOptions,
     ) -> Result<OcrResult, Failure> {
         let bitmap = software_bitmap(image)?;
-        // Prefer the requested language; fall back to user-profile languages so
-        // a stale "en-US" config keeps working when the OS language differs.
-        let engine = Language::CreateLanguage(&options.language.as_str().into())
-            .ok()
-            .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
-            .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
-            .ok_or(Failure::Engine)?;
+        // Prefer the requested language; only fall back to user-profile
+        // languages when empty or default "en-US" so an explicit uninstalled
+        // non-default language fails loudly with Failure::Engine.
+        let engine = resolve_winrt_engine(
+            &options.language,
+            |tag| {
+                Language::CreateLanguage(&tag.into())
+                    .ok()
+                    .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
+            },
+            || OcrEngine::TryCreateFromUserProfileLanguages().ok(),
+        )?;
         let result = engine
             .RecognizeAsync(&bitmap)
             .map_err(|_| Failure::Engine)?
@@ -954,6 +1077,141 @@ mod common_tests {
         let img = CapturedImage::from_rgba(4, 3, vec![255; 4 * 3 * 4]);
         let decoded = decode_captured_image(&img).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (4, 3));
+    }
+
+    #[test]
+    fn tesseract_spec_skips_empty_secondary_and_validates_unpacked_tokens() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("tessdata");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("fra.traineddata"), b"synthetic").unwrap();
+        std::fs::write(dir.join("eng.traineddata"), b"synthetic").unwrap();
+
+        // Empty / whitespace-only secondary languages must NOT normalize to "eng".
+        let opts = RecognizeOptions {
+            language: "fra".into(),
+            secondary_languages: vec!["".into(), "   ".into(), "\t\n".into()],
+            min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+        };
+        let (lang, datapath) = resolve_tesseract_spec(&opts, std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(lang, "fra");
+        assert_eq!(datapath.as_deref(), dir.to_str());
+
+        // With no discovered tessdata (datapath == None), empty/whitespace secondaries
+        // are still skipped, while valid plain tokens pass through normalized.
+        let opts_unpacked = RecognizeOptions {
+            language: "fr-CA".into(),
+            secondary_languages: vec!["".into(), "  ".into(), "de-DE".into(), "deu".into()],
+            min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+        };
+        let (lang, datapath) = resolve_tesseract_spec(&opts_unpacked, &[]).unwrap();
+        assert_eq!(lang, "fra+deu");
+        assert_eq!(datapath, None);
+
+        // When datapath is None, non-plain primary or secondary tokens (path traversal
+        // or `+` injection) must be rejected before reaching Tesseract::new.
+        for bad in ["../eng", "eng/../../etc", "eng+deu", ".hidden", "a b"] {
+            let bad_primary = RecognizeOptions::new(bad);
+            assert_eq!(
+                resolve_tesseract_spec(&bad_primary, &[]),
+                Err(Failure::Engine),
+                "bad primary {bad:?} must fail"
+            );
+            let bad_secondary = RecognizeOptions {
+                language: "eng".into(),
+                secondary_languages: vec![bad.into()],
+                min_confidence: crate::core::DEFAULT_MIN_CONFIDENCE,
+            };
+            assert_eq!(
+                resolve_tesseract_spec(&bad_secondary, &[]),
+                Err(Failure::Engine),
+                "bad secondary {bad:?} must fail"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn datapath_rejects_non_utf8_paths_without_lossy_replacement() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = std::path::Path::new(OsStr::from_bytes(b"/tmp/tessdata-\xff"));
+        assert_eq!(path_to_utf8(non_utf8), None);
+        let valid = std::path::Path::new("/tmp/tessdata-valid");
+        assert_eq!(path_to_utf8(valid).as_deref(), Some("/tmp/tessdata-valid"));
+    }
+
+    #[test]
+    fn winrt_engine_resolution_restricts_profile_fallback_to_empty_and_default() {
+        // Explicit language succeeds directly without calling profile fallback.
+        let mut profile_called = false;
+        let resolved = resolve_winrt_engine(
+            "ja-JP",
+            |tag| Some(format!("lang:{tag}")),
+            || {
+                profile_called = true;
+                Some("profile".to_owned())
+            },
+        );
+        assert_eq!(resolved, Ok("lang:ja-JP".to_owned()));
+        assert!(!profile_called);
+
+        // Explicit non-default language that fails TryCreateFromLanguage MUST fail
+        // with Failure::Engine instead of silently falling back to OS profile.
+        let mut profile_called = false;
+        let failed = resolve_winrt_engine(
+            "ja-JP",
+            |_| None::<String>,
+            || {
+                profile_called = true;
+                Some("profile".to_owned())
+            },
+        );
+        assert_eq!(failed, Err(Failure::Engine));
+        assert!(!profile_called);
+
+        // Default "en-US" falls back to profile languages when unavailable.
+        let fallback_default =
+            resolve_winrt_engine("en-US", |_| None, || Some("profile".to_owned()));
+        assert_eq!(fallback_default, Ok("profile".to_owned()));
+
+        // Empty / whitespace language uses profile languages directly.
+        let mut lang_called = false;
+        let fallback_empty = resolve_winrt_engine(
+            "   ",
+            |_| {
+                lang_called = true;
+                Some("lang".to_owned())
+            },
+            || Some("profile".to_owned()),
+        );
+        assert_eq!(fallback_empty, Ok("profile".to_owned()));
+        assert!(!lang_called);
+    }
+
+    #[test]
+    fn winrt_resize_filter_uses_triangle_for_downscale_including_wide_tiny_strips() {
+        // Wide tiny strip: height < 64, width > max_dim -> downscales with Triangle.
+        assert_eq!(fit_winrt_dimensions(3000, 40, 2600), Some((2600, 35)));
+        assert!(matches!(
+            winrt_resize_filter(3000, 40, 2600, 35),
+            image::imageops::FilterType::Triangle
+        ));
+        // Normal downscale -> Triangle.
+        assert!(matches!(
+            winrt_resize_filter(3840, 2160, 2600, 1463),
+            image::imageops::FilterType::Triangle
+        ));
+        // Tiny upscale -> CatmullRom.
+        assert!(matches!(
+            winrt_resize_filter(100, 24, 300, 72),
+            image::imageops::FilterType::CatmullRom
+        ));
+        // End-to-end prepare_winrt_rgba on wide tiny strip stays within max_dim (no padding).
+        let strip = [10, 20, 30, 255].repeat(3000 * 40);
+        let (w, h, bgra) = prepare_winrt_rgba(3000, 40, &strip, 2600).unwrap();
+        assert_eq!((w, h), (2600, 35));
+        assert_eq!(bgra.len(), (w * h * 4) as usize);
     }
 }
 

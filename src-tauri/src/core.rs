@@ -338,22 +338,26 @@ pub fn validate_captured_image(image: &CapturedImage) -> Result<(), Failure> {
     }
 }
 
-pub fn validate_png(bytes: &[u8]) -> Result<(), &'static str> {
-    if bytes.len() > MAX_BYTES || !crate::geometry::is_png(bytes) {
-        return Err("invalid_png");
-    }
-    // Dimensions are checked BEFORE allocating a decoded image. Decoder limits also
-    // bound its internal allocations; a successful signature alone proves nothing.
+fn png_reader_with_limits(bytes: &[u8]) -> image::ImageReader<Cursor<&[u8]>> {
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(MAX_PIXELS * 8);
     reader.limits(limits);
-    let (width, height) =
-        image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png)
-            .into_dimensions()
-            .map_err(|_| "invalid_png")?;
+    reader
+}
+
+pub fn validate_png(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() > MAX_BYTES || !crate::geometry::is_png(bytes) {
+        return Err("invalid_png");
+    }
+    // Dimensions are checked BEFORE allocating a decoded image. Apply decoder
+    // limits to BOTH the dimension probe (which parses pre-IDAT chunks) and
+    // the full decode; a successful signature alone proves nothing.
+    let (width, height) = png_reader_with_limits(bytes)
+        .into_dimensions()
+        .map_err(|_| "invalid_png")?;
     if width == 0
         || height == 0
         || width > MAX_DIMENSION
@@ -362,7 +366,9 @@ pub fn validate_png(bytes: &[u8]) -> Result<(), &'static str> {
     {
         return Err("invalid_png");
     }
-    reader.decode().map_err(|_| "invalid_png")?;
+    png_reader_with_limits(bytes)
+        .decode()
+        .map_err(|_| "invalid_png")?;
     Ok(())
 }
 
@@ -405,6 +411,26 @@ mod tests {
         let mut truncated = png();
         truncated.truncate(truncated.len() / 2);
         assert!(validate_png(&truncated).is_err());
+    }
+    #[test]
+    fn png_dimension_probe_enforces_decoder_limits() {
+        for (w, h) in [(MAX_DIMENSION + 1, 1), (1, MAX_DIMENSION + 1)] {
+            let mut buffer = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(w, h)
+                .write_to(&mut buffer, image::ImageFormat::Png)
+                .unwrap();
+            let bytes = buffer.into_inner();
+            // Sanity check: an un-limited reader accepts the oversized dimensions.
+            assert_eq!(
+                image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png)
+                    .into_dimensions()
+                    .unwrap(),
+                (w, h)
+            );
+            // The limited dimension probe must reject it directly.
+            assert!(png_reader_with_limits(&bytes).into_dimensions().is_err());
+            assert!(validate_png(&bytes).is_err());
+        }
     }
     struct Capture {
         image: CapturedImage,
